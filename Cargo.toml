@@ -1,0 +1,8 @@
+[workspace]
+resolver = "3"
+members = ["crates/ariadne-bethesda", "crates/ariadne-cli","crates/ariadne-core", "crates/ariadne-downloads", "crates/ariadne-games", "crates/ariadne-gui", "crates/ariadne-nexus", "crates/ariadne-protocol", "crates/ariadne-security", "crates/ariadne-vfs", "crates/ariadne-vfs-fuse", "crates/ariadne-vfs-winfsp"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/Monitor221hz/Ariadne-Mod-Manager"
