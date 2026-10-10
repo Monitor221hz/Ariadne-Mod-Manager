@@ -6,3 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+keyring = "4.2.0"
+
+[dev-dependencies]
+keyring-core = "1"
