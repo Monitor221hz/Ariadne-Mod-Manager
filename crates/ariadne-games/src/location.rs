@@ -45,3 +45,25 @@ pub struct InstalledGame<'a> {
 }
 pub mod steam;
 pub mod store;
+
+#[cfg(test)]
+mod tests {
+    use crate::location::{Vendor, VendorParseError};
+    #[test]
+    fn vendor_display_fromstr_roundtrip() {
+        let v = Vendor::Steam(489830);
+        assert_eq!(v.to_string(), "steam_489830");
+        assert_eq!("steam_489830".parse::<Vendor>(), Ok(v))
+    }
+    #[test]
+    fn vendor_parse_rejects_bad_input() {
+        assert_eq!(
+            "epic_1".parse::<Vendor>(),
+            Err(VendorParseError::InvalidPrefix)
+        );
+        assert_eq!(
+            "steam_abc".parse::<Vendor>(),
+            Err(VendorParseError::InvalidId)
+        )
+    }
+}

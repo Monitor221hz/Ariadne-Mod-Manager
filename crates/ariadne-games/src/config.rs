@@ -1,11 +1,6 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
-
-use crate::location::Vendor::{self};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VendorInfo {
@@ -34,6 +29,7 @@ impl GamePath {
 pub struct SupportedGame {
     pub name: String,
     pub vendors: VendorInfo,
+    pub protocol_ids: IndexMap<String, String>,
     pub root: GamePath,
     pub deploy_paths: IndexMap<String, GamePath>,
     pub install_paths: IndexMap<String, GamePath>,
@@ -41,36 +37,60 @@ pub struct SupportedGame {
     pub load_order_builder: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GameCatalog {
-    pub games: Vec<SupportedGame>,
-    steam_map: HashMap<u32, usize>,
-    gog_map: HashMap<u32, usize>,
-}
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
 
-impl GameCatalog {
-    pub fn new(games: Vec<SupportedGame>) -> GameCatalog {
-        let steam_map: HashMap<u32, usize> = games
-            .iter()
-            .enumerate()
-            .filter_map(|(i, game)| game.vendors.steam.map(|id| (id, i)))
-            .collect();
-        let gog_map: HashMap<u32, usize> = games
-            .iter()
-            .enumerate()
-            .filter_map(|(i, game)| game.vendors.gog.map(|id| (id, i)))
-            .collect();
-        GameCatalog {
-            games,
-            steam_map,
-            gog_map,
-        }
+    use crate::config::SupportedGame;
+
+    #[test]
+    fn deserialize_supported_game() {
+        let game: SupportedGame = serde_json::from_str(SAMPLE).unwrap();
+
+        assert_eq!(game.name, "Skyrim Special Edition");
+        assert_eq!(game.vendors.steam, Some(489830));
+        assert_eq!(game.vendors.gog, None);
+        assert_eq!(
+            game.protocol_ids.get("nxm").expect("nxm id not found"),
+            "skyrimspecialedition"
+        );
+        assert_eq!(
+            game.protocol_ids.get("modl").expect("modl id not found"),
+            "skyrimse"
+        );
+        let data = game.install_paths.get("Data").expect("Data target missing");
+        assert_eq!(data.path, PathBuf::from("Data"));
+        assert_eq!(data.patterns, ["*.esp", "*.bsa"]);
+        assert_eq!(game.launch_targets, ["skse64_loader.exe", "SkyrimSE.exe"]);
+
+        assert!(game.deploy_paths.contains_key("appData"));
+        assert_eq!(game.load_order_builder.as_deref(), Some("skyrimse"));
     }
 
-    pub fn find(&self, vendor: &Vendor) -> Option<&SupportedGame> {
-        self.games.get(*match vendor {
-            Vendor::Steam(id) => self.steam_map.get(id)?,
-            Vendor::Gog(id) => self.gog_map.get(id)?,
-        })
+    #[test]
+    fn roundtrip_preserves_data() {
+        let first: SupportedGame = serde_json::from_str(SAMPLE).unwrap();
+        let json = serde_json::to_string(&first).unwrap();
+        let second: SupportedGame = serde_json::from_str(&json).unwrap();
+        assert_eq!(first, second);
     }
+
+    const SAMPLE: &str = r#"{
+        "name": "Skyrim Special Edition",
+        "vendors": { "steam": 489830, "gog": null },
+        "protocol_ids": { "nxm": "skyrimspecialedition", "modl": "skyrimse" }
+        "root": { "path": "", "patterns": [] },
+        "deploy_paths": {
+            "appData": {
+                "path": "%LOCALAPPDATA%\\Skyrim Special Edition",
+                "patterns": []
+            }
+        },
+        "install_paths": {
+            "Data": { "path": "Data", "patterns": ["*.esp", "*.bsa"] },
+            "Root": { "path": "", "patterns": ["skse64*.dll"] }
+        },
+        "launch_targets": ["skse64_loader.exe", "SkyrimSE.exe"],
+        "load_order_builder": "skyrimse"
+    }"#;
 }

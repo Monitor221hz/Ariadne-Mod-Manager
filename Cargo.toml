@@ -6,3 +6,6 @@ members = ["crates/ariadne-bethesda", "crates/ariadne-cli","crates/ariadne-core"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/Monitor221hz/Ariadne-Mod-Manager"
+
+# [workspace.lints.rust]
+# missing_docs = "warn"

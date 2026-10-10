@@ -7,7 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::GameCatalog,
+    catalog::GameCatalog,
     location::{InstalledGame, Vendor},
 };
 
@@ -60,4 +60,54 @@ pub fn load_all<'a>(folder: &Path, catalog: &'a GameCatalog) -> io::Result<Vec<I
             Some(load(&path, catalog).ok()?)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use indexmap::IndexMap;
+    use tempfile::tempdir;
+
+    use crate::{
+        catalog::GameCatalog,
+        config::{GamePath, SupportedGame, VendorInfo},
+        location::{
+            InstalledGame, Vendor,
+            store::{load, save},
+        },
+    };
+
+    fn test_game(name: &str, steam: Option<u32>, gog: Option<u32>) -> SupportedGame {
+        SupportedGame {
+            name: name.to_string(),
+            vendors: VendorInfo { steam, gog },
+            protocol_ids: IndexMap::new(),
+            root: GamePath {
+                path: PathBuf::new(),
+                patterns: vec![],
+            },
+            deploy_paths: IndexMap::new(),
+            install_paths: IndexMap::new(),
+            launch_targets: vec![],
+            load_order_builder: None,
+        }
+    }
+
+    #[test]
+    fn save_and_load_roundtrips() {
+        let dir = tempdir().unwrap();
+        let game = test_game("Test", Some(489830), None);
+        let catalog = GameCatalog::new(vec![game]);
+        let installed_game = InstalledGame {
+            path: PathBuf::from("C:/Games/TestGame"),
+            config: catalog.find(&Vendor::Steam(489830)).unwrap(),
+            vendor: Vendor::Steam(489830),
+        };
+
+        save(&installed_game, dir.path()).unwrap();
+        let loaded = load(&dir.path().join("steam_489830.json"), &catalog).unwrap();
+        assert_eq!(loaded.path, installed_game.path);
+        assert_eq!(loaded.vendor, installed_game.vendor);
+    }
 }

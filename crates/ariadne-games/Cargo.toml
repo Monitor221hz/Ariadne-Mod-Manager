@@ -10,3 +10,6 @@ serde = { version = "1.0.229", features = ["derive"] }
 indexmap = { version = "2.14.2", features = ["std", "serde"] }
 steamlocate = "2.1.1"
 serde_json = "1.0.151"
+
+[dev-dependencies]
+tempfile = "3.27.0"
