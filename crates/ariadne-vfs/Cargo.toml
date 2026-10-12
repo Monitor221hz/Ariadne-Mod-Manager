@@ -8,4 +8,5 @@ repository.workspace = true
 [dependencies]
 bitflags = "2.13.2"
 indexmap = "2.14.2"
+slotmap = "1.1.1"
 uncased = "0.9.10"
