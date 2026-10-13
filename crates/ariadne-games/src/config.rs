@@ -78,7 +78,7 @@ mod tests {
     const SAMPLE: &str = r#"{
         "name": "Skyrim Special Edition",
         "vendors": { "steam": 489830, "gog": null },
-        "protocol_ids": { "nxm": "skyrimspecialedition", "modl": "skyrimse" }
+        "protocol_ids": { "nxm": "skyrimspecialedition", "modl": "skyrimse" },
         "root": { "path": "", "patterns": [] },
         "deploy_paths": {
             "appData": {
