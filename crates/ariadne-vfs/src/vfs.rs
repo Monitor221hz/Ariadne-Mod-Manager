@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use camino::Utf8PathBuf;
 
 use bitflags::bitflags;
 bitflags! {
@@ -13,18 +13,20 @@ bitflags! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRule {
     pub image: String,
-    pub output_dir: PathBuf,
+    pub output_dir: Utf8PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualSettings {
     pub copy_up: bool,
-    pub mount_point: PathBuf,
+    pub mount_point: Utf8PathBuf,
     pub output_rules: Vec<OutputRule>,
-    pub in_place_path: Option<PathBuf>,
+    pub in_place_path: Option<Utf8PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskEntry {
-    pub path: PathBuf,
+    pub path: Utf8PathBuf,
 }
+
+pub const WHITEOUT_EXT: &str = "snip";

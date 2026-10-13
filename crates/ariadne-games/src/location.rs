@@ -1,5 +1,5 @@
 use crate::config::SupportedGame;
-use std::path::PathBuf;
+use camino::Utf8PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Vendor {
@@ -39,7 +39,7 @@ impl std::str::FromStr for Vendor {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledGame<'a> {
-    pub path: PathBuf,
+    pub path: Utf8PathBuf,
     pub config: &'a SupportedGame,
     pub vendor: Vendor,
 }

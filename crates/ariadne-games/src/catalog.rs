@@ -38,7 +38,7 @@ impl GameCatalog {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use camino::Utf8PathBuf;
 
     use indexmap::IndexMap;
 
@@ -53,7 +53,7 @@ mod tests {
             vendors: VendorInfo { steam, gog },
             protocol_ids: IndexMap::new(),
             root: GamePath {
-                path: PathBuf::new(),
+                path: Utf8PathBuf::new(),
                 patterns: vec![],
             },
             deploy_paths: IndexMap::new(),

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+camino = { version = "1.2.6", features = ["serde1"] }
 serde = { version = "1.0.229", features = ["derive"] }
 indexmap = { version = "2.14.2", features = ["std", "serde"] }
 steamlocate = "2.1.1"

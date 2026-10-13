@@ -1,6 +1,6 @@
+use camino::{Utf8Path, Utf8PathBuf};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VendorInfo {
@@ -10,18 +10,18 @@ pub struct VendorInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Executable {
-    pub file: PathBuf,
+    pub file: Utf8PathBuf,
     pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct GamePath {
-    pub path: PathBuf,
+    pub path: Utf8PathBuf,
     pub patterns: Vec<String>,
 }
 
 impl GamePath {
-    pub fn resolve(&self, installed_path: &Path) -> PathBuf {
+    pub fn resolve(&self, installed_path: &Utf8Path) -> Utf8PathBuf {
         installed_path.join(&self.path)
     }
 }
@@ -39,7 +39,7 @@ pub struct SupportedGame {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use camino::Utf8PathBuf;
 
     use crate::config::SupportedGame;
 
@@ -59,7 +59,7 @@ mod tests {
             "skyrimse"
         );
         let data = game.install_paths.get("Data").expect("Data target missing");
-        assert_eq!(data.path, PathBuf::from("Data"));
+        assert_eq!(data.path, Utf8PathBuf::from("Data"));
         assert_eq!(data.patterns, ["*.esp", "*.bsa"]);
         assert_eq!(game.launch_targets, ["skse64_loader.exe", "SkyrimSE.exe"]);
 

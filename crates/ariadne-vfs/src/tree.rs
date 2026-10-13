@@ -1,3 +1,5 @@
+pub mod link;
+
 use std::mem;
 
 use bitflags::bitflags;
@@ -20,18 +22,6 @@ bitflags! {
         const DIR = 0x1;
         const PLACEHOLDER = 0x2;
         const CREATE_TARGET = 0x4;
-    }
-}
-
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct LinkFlags: u8
-    {
-        const NONE = 0;
-        const FAIL_IF_EXISTS = 0x1;
-        const CREATE_TARGET = 0x4;
-        const RECURSIVE = 0x8;
-        const WHITEOUTS = 0x10;
     }
 }
 
@@ -118,12 +108,28 @@ impl<T> VirtualTree<T> {
         self[self.root].data()
     }
 
+    pub fn set_data_of(&mut self, id: NodeId, data: Option<T>) {
+        self[id].data = data;
+    }
+
+    pub fn set_data(&mut self, data: Option<T>) {
+        self.set_data_of(self.root, data);
+    }
+
     pub fn flags_of(&self, id: NodeId) -> NodeFlags {
         self[id].flags()
     }
 
     pub fn flags(&self) -> NodeFlags {
         self[self.root].flags()
+    }
+
+    pub fn set_flags_of(&mut self, id: NodeId, flag: NodeFlags, enable: bool) {
+        self[id].flags.set(flag, enable);
+    }
+
+    pub fn set_flags(&mut self, flag: NodeFlags, enable: bool) {
+        self.set_flags_of(self.root, flag, enable);
     }
 
     pub fn is_dir_of(&self, id: NodeId) -> bool {
