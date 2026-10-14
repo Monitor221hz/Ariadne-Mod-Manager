@@ -22,6 +22,7 @@ bitflags! {
         const DIR = 0x1;
         const PLACEHOLDER = 0x2;
         const CREATE_TARGET = 0x4;
+        const DELETED = 0x8;
     }
 }
 
@@ -203,7 +204,6 @@ impl<T> VirtualTree<T> {
 
     pub fn remove_children_from(&mut self, id: NodeId) {
         let children = mem::take(&mut self[id].children).into_values();
-        self[id].children.clear();
         for child in children {
             self.remove_node(child);
         }
@@ -518,7 +518,7 @@ pub mod tests {
     #[test]
     fn push_file_type_mismatched_dir_replaced() {
         let mut tree = new_tree();
-        let file = tree.push_file("meshes", Some("now-a-file".into()), NodeFlags::NONE);
+        let file = tree.push_file("data/meshes", Some("now-a-file".into()), NodeFlags::NONE);
         assert!(!tree.is_dir_of(file));
         assert_eq!(tree.children_of(file).count(), 0);
         assert_eq!(tree.data_of(file).unwrap(), "now-a-file");
