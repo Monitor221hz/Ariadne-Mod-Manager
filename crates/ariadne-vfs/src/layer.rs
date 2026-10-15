@@ -13,7 +13,6 @@ pub enum LayerRole<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layer<T> {
     pub provider: ProviderId,
-    pub priority: u32,
     pub role: LayerRole<T>,
 }
 
@@ -73,49 +72,67 @@ impl<T> LayerStack<T> {
     pub fn top_visible(&self) -> bool {
         !matches!(self.top_role(), Some(LayerRole::Delete))
     }
-
+    // backend refactor?
+    // providers: SlotMap<ProviderId, Provider>,
+    // load_order: Vec<ProviderId>,                     // user-visible order?
+    // rank_of:    SecondaryMap<ProviderId, u32>,       // fn rank of
     fn upsert_layer(
         &mut self,
         provider: ProviderId,
-        priority: u32,
         role: LayerRole<T>,
-    ) -> Result<usize, ProviderId> {
-        match self.layers.binary_search_by_key(&priority, |l| l.priority) {
-            Ok(i) if self.layers[i].provider == provider => {
+        rank: impl Fn(ProviderId) -> u32,
+    ) -> usize {
+        let new_rank = rank(provider);
+
+        match self
+            .layers
+            .binary_search_by(|l| rank(l.provider).cmp(&new_rank))
+        {
+            Ok(i) => {
                 self.layers[i].role = role;
-                return Ok(i);
+                i
             }
-            Ok(i) => return Err(self.layers[i].provider),
             Err(i) => {
-                self.layers.insert(
-                    i,
-                    Layer {
-                        provider,
-                        priority,
-                        role,
-                    },
-                );
-                return Ok(i);
+                self.layers.insert(i, Layer { provider, role });
+                i
             }
         }
+        // match self.layers.binary_search_by_key(&priority, |l| l.priority) {
+        //     Ok(i) if self.layers[i].provider == provider => {
+        //         self.layers[i].role = role;
+        //         return Ok(i);
+        //     }
+        //     Ok(i) => return Err(self.layers[i].provider),
+        //     Err(i) => {
+        //         self.layers.insert(
+        //             i,
+        //             Layer {
+        //                 provider,
+        //                 priority,
+        //                 role,
+        //             },
+        //         );
+        //         return Ok(i);
+        //     }
+        // }
     }
 
     pub fn overlay_file(
         &mut self,
         provider: ProviderId,
-        priority: u32,
         data: T,
-    ) -> Result<usize, ProviderId> {
-        self.upsert_layer(provider, priority, LayerRole::File(data))
+        rank: impl Fn(ProviderId) -> usize,
+    ) -> usize {
+        self.upsert_layer(provider, LayerRole::File(data), rank)
     }
 
     pub fn overlay_dir(
         &mut self,
         provider: ProviderId,
-        priority: u32,
         data: Option<T>,
-    ) -> Result<usize, ProviderId> {
-        self.upsert_layer(provider, priority, LayerRole::Dir(data))
+        rank: impl Fn(ProviderId) -> usize,
+    ) -> usize {
+        self.upsert_layer(provider, LayerRole::Dir(data), rank)
     }
 
     pub fn overlay_delete(
