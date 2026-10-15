@@ -1,5 +1,4 @@
 pub mod link;
-
 use std::mem;
 
 use bitflags::bitflags;
@@ -7,7 +6,10 @@ use indexmap::IndexMap;
 use slotmap::{SlotMap, new_key_type};
 use uncased::{AsUncased, Uncased};
 
-use crate::wildcard;
+use crate::{
+    layer::{LayerStack, ProviderId},
+    wildcard,
+};
 
 pub fn components(path: &str) -> impl Iterator<Item = &str> + '_ {
     path.split(['/', '\\'])
@@ -19,10 +21,8 @@ bitflags! {
     pub struct NodeFlags: u8
     {
         const NONE = 0x0;
-        const DIR = 0x1;
         const PLACEHOLDER = 0x2;
         const CREATE_TARGET = 0x4;
-        const DELETED = 0x8;
     }
 }
 
@@ -30,26 +30,38 @@ new_key_type! {
     pub struct NodeId;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VirtualNode<T> {
     name: Box<str>,
     flags: NodeFlags,
-    data: Option<T>,
+    layers: LayerStack<T>,
     parent: Option<NodeId>,
     children: IndexMap<Uncased<'static>, NodeId>,
 }
 
 impl<T> VirtualNode<T> {
     pub fn is_dir(&self) -> bool {
-        self.flags.contains(NodeFlags::DIR)
+        self.layers().is_top_dir()
     }
+
     pub fn is_file(&self) -> bool {
-        !self.is_dir()
+        self.layers().is_top_file()
     }
+
     pub fn name(&self) -> &str {
         self.name.as_ref()
     }
+
+    pub fn layers(&self) -> &LayerStack<T> {
+        &self.layers
+    }
+
+    pub fn layers_mut(&mut self) -> &mut LayerStack<T> {
+        &mut self.layers
+    }
+
     pub fn data(&self) -> Option<&T> {
-        self.data.as_ref()
+        self.layers().top_data()
     }
     pub fn flags(&self) -> NodeFlags {
         self.flags
@@ -85,8 +97,8 @@ impl<T> VirtualTree<T> {
         let mut map: SlotMap<NodeId, VirtualNode<T>> = SlotMap::with_key();
         let root = map.insert(VirtualNode {
             name: "".into(),
-            flags: NodeFlags::DIR,
-            data: None,
+            flags: NodeFlags::NONE,
+            layers: LayerStack::new(),
             parent: None,
             children: IndexMap::new(),
         });
@@ -102,19 +114,31 @@ impl<T> VirtualTree<T> {
     }
 
     pub fn data_of(&self, id: NodeId) -> Option<&T> {
-        self[id].data()
+        self[id].layers().top_data()
     }
 
     pub fn data(&self) -> Option<&T> {
-        self[self.root].data()
+        self[self.root].layers().top_data()
     }
 
-    pub fn set_data_of(&mut self, id: NodeId, data: Option<T>) {
-        self[id].data = data;
+    pub fn layers_of(&self, id: NodeId) -> &LayerStack<T> {
+        self[id].layers()
     }
 
-    pub fn set_data(&mut self, data: Option<T>) {
-        self.set_data_of(self.root, data);
+    pub fn layers(&self) -> &LayerStack<T> {
+        self[self.root].layers()
+    }
+
+    pub fn layers_of_mut(&mut self, id: NodeId) -> &mut LayerStack<T> {
+        self[id].layers_mut()
+    }
+
+    pub fn is_visible_of(&self, id: NodeId) -> bool {
+        self[id].layers().top_visible()
+    }
+
+    pub fn layers_mut(&mut self) -> &mut LayerStack<T> {
+        self.layers_of_mut(self.root)
     }
 
     pub fn flags_of(&self, id: NodeId) -> NodeFlags {
@@ -179,12 +203,28 @@ impl<T> VirtualTree<T> {
         self.children_of(self.root)
     }
 
+    pub fn visible_children_of<'a>(&'a self, id: NodeId) -> impl Iterator<Item = NodeId> + 'a {
+        self.children_of(id).filter(|&c| self.is_visible_of(c))
+    }
+
+    pub fn visible_children<'a>(&'a self) -> impl Iterator<Item = NodeId> + 'a {
+        self.visible_children_of(self.root)
+    }
+
     pub fn child_of(&self, id: NodeId, name: &str) -> Option<NodeId> {
         self[id].children.get(name.as_uncased()).cloned()
     }
 
     pub fn child(&self, name: &str) -> Option<NodeId> {
         self.child_of(self.root, name)
+    }
+
+    pub fn visible_child_of(&self, id: NodeId, name: &str) -> Option<NodeId> {
+        self.child_of(id, name).filter(|&c| self.is_visible_of(c))
+    }
+
+    pub fn visible_child(&self, name: &str) -> Option<NodeId> {
+        self.visible_child_of(self.root, name)
     }
 
     pub fn push_from(&mut self, parent_id: NodeId, mut child: VirtualNode<T>) -> NodeId {
@@ -246,7 +286,7 @@ impl<T> VirtualTree<T> {
     pub fn find_from(&self, id: NodeId, path: &str) -> Option<NodeId> {
         let mut current = id;
         for component in components(path) {
-            current = *self[current].children.get(component.as_uncased())?;
+            current = self.child_of(current, component)?;
         }
         Some(current)
     }
@@ -255,10 +295,26 @@ impl<T> VirtualTree<T> {
         self.find_from(self.root, path)
     }
 
+    pub fn find_resolvable_from(&self, id: NodeId, path: &str) -> Option<NodeId> {
+        let mut current = id;
+        for component in components(path) {
+            let was_dir = self.is_dir_of(current);
+            current = self.visible_child_of(current, component)?;
+            if !was_dir {
+                return None;
+            }
+        }
+        Some(current)
+    }
+
+    pub fn find_resolvable(&self, path: &str) -> Option<NodeId> {
+        self.find_resolvable_from(self.root, path)
+    }
+
     pub fn walk_from<'a>(&'a self, id: NodeId, path: &'a str) -> impl Iterator<Item = NodeId> + 'a {
         let mut current = id;
         components(path).map_while(move |component| {
-            current = *self[current].children.get(component.as_uncased())?;
+            current = self.child_of(current, component)?;
             Some(current)
         })
     }
@@ -267,107 +323,210 @@ impl<T> VirtualTree<T> {
         self.walk_from(self.root, path)
     }
 
-    fn wildcard_inner(&self, id: NodeId, pattern: &str, output: &mut Vec<NodeId>) {
-        for child in self.children_of(id) {
-            if pattern.len() > 1
-                && pattern.starts_with('*')
-                && matches!(pattern.as_bytes()[1], b'/' | b'\\')
-                && self.is_dir_of(child)
-            {
-                self.wildcard_inner(child, &pattern[2..], output);
-            } else if let Some(remainder) = wildcard::partial_match(self.name_of(child), pattern) {
-                if remainder.is_empty() || remainder == "*" {
-                    output.push(child);
-                }
-                if self.is_dir_of(child) {
-                    self.wildcard_inner(child, remainder.trim_start_matches(['\\', '/']), output);
-                }
+    pub fn walk_resolvable_from<'a>(
+        &'a self,
+        id: NodeId,
+        path: &'a str,
+    ) -> impl Iterator<Item = NodeId> + 'a {
+        let mut current = id;
+        components(path).map_while(move |component| {
+            let was_dir = self.is_dir_of(current);
+            current = self.visible_child_of(current, component)?;
+            if !was_dir {
+                return None;
             }
-        }
+            Some(current)
+        })
     }
 
-    pub fn wildcard(&self, pattern: &str) -> Vec<NodeId> {
-        let mut result = Vec::new();
+    pub fn walk_resolvable<'a>(&'a self, path: &'a str) -> impl Iterator<Item = NodeId> + 'a {
+        self.walk_resolvable_from(self.root, path)
+    }
+
+    fn wildcard_iter<'a>(
+        &'a self,
+        id: NodeId,
+        pattern: &'a str,
+    ) -> Box<dyn Iterator<Item = NodeId> + 'a> {
+        Box::new(self.children_of(id).flat_map(
+            move |child| -> Box<dyn Iterator<Item = NodeId> + 'a> {
+                if pattern.len() > 1
+                    && pattern.starts_with('*')
+                    && matches!(pattern.as_bytes()[1], b'/' | b'\\')
+                    && self.is_dir_of(child)
+                {
+                    return self.wildcard_iter(child, &pattern[2..]);
+                }
+
+                let Some(remainder) = wildcard::partial_match(self.name_of(child), pattern) else {
+                    return Box::new(std::iter::empty());
+                };
+
+                let yielded = (remainder.is_empty() || remainder == "*").then_some(child);
+
+                let descent = self
+                    .is_dir_of(child)
+                    .then(|| self.wildcard_iter(child, remainder.trim_start_matches(['\\', '/'])));
+
+                Box::new(yielded.into_iter().chain(descent.into_iter().flatten()))
+            },
+        ))
+    }
+
+    pub fn wildcard<'a>(&'a self, pattern: &'a str) -> Box<dyn Iterator<Item = NodeId> + 'a> {
         let split = match pattern.find(['*', '?']) {
             Some(0) | None => None,
             Some(i) => pattern[..=i].rfind(['\\', '/']),
         };
         match split {
-            Some(sep) => {
-                if let Some(node) = self.find_from(self.root, &pattern[..sep]) {
-                    self.wildcard_inner(node, &pattern[sep + 1..], &mut result);
-                }
-            }
-            None => self.wildcard_inner(self.root, pattern, &mut result),
+            Some(sep) => match self.find_from(self.root, &pattern[..sep]) {
+                Some(node) => self.wildcard_iter(node, &pattern[sep + 1..]),
+                None => Box::new(std::iter::empty()),
+            },
+            None => self.wildcard_iter(self.root, pattern),
         }
-        result
     }
 
-    pub fn push_file_from(
+    fn upsert_layer_from<F>(
+        &mut self,
+        id: NodeId,
+        path: &str,
+        flags: NodeFlags,
+        f: F,
+    ) -> Result<NodeId, ProviderId>
+    where
+        F: FnOnce(&mut LayerStack<T>) -> Result<usize, ProviderId>,
+    {
+        let mut current = id;
+        let mut name: &str = "";
+        for component in components(path) {
+            if !name.is_empty() {
+                current = self.pseudo_dir_from(current, name);
+            }
+            name = component;
+        }
+        if name.is_empty() {
+            return Ok(current);
+        }
+        if let Some(&next) = self[current].children.get(name.as_uncased()) {
+            f(self.layers_of_mut(next))?;
+            Ok(next)
+        } else {
+            let mut child = VirtualNode {
+                name: name.into(),
+                flags,
+                layers: LayerStack::new(),
+                parent: Some(current),
+                children: IndexMap::new(),
+            };
+            f(child.layers_mut())?;
+            Ok(self.push_from(current, child))
+        }
+    }
+
+    pub fn push_dir_layer_from(
         &mut self,
         id: NodeId,
         path: &str,
         data: Option<T>,
         flags: NodeFlags,
-    ) -> NodeId {
-        let mut current = id;
-        let mut name: &str = "";
-        for component in components(path) {
-            if !name.is_empty() {
-                current = self.create_dir_from(current, name);
-            }
-            name = component;
-        }
-
-        if name.is_empty() {
-            return current;
-        }
-        if let Some(&next) = self[current].children.get(name.as_uncased()) {
-            if self.is_dir_of(next) && !flags.contains(NodeFlags::DIR) {
-                self.remove_children_from(next)
-            }
-            let existing = &mut self[next];
-            existing.data = data;
-            existing.flags = flags;
-            next
-        } else {
-            let child = VirtualNode {
-                name: name.into(),
-                flags,
-                data,
-                parent: Some(current),
-                children: IndexMap::new(),
-            };
-            self.push_from(current, child)
-        }
+        provider: ProviderId,
+        priority: u32,
+    ) -> Result<NodeId, ProviderId> {
+        self.upsert_layer_from(id, path, flags, |l| l.overlay_dir(provider, priority, data))
     }
 
-    pub fn push_file(&mut self, path: &str, data: Option<T>, flags: NodeFlags) -> NodeId {
-        self.push_file_from(self.root, path, data, flags)
+    pub fn push_dir_layer(
+        &mut self,
+        path: &str,
+        data: Option<T>,
+        flags: NodeFlags,
+        provider: ProviderId,
+        priority: u32,
+    ) -> Result<NodeId, ProviderId> {
+        self.push_dir_layer_from(self.root, path, data, flags, provider, priority)
     }
 
-    pub fn create_dir_all_from(&mut self, id: NodeId, path: &str) -> NodeId {
+    pub fn push_file_layer_from(
+        &mut self,
+        id: NodeId,
+        path: &str,
+        data: T,
+        flags: NodeFlags,
+        provider: ProviderId,
+        priority: u32,
+    ) -> Result<NodeId, ProviderId> {
+        self.upsert_layer_from(id, path, flags, |l| {
+            l.overlay_file(provider, priority, data)
+        })
+    }
+
+    pub fn push_file_layer(
+        &mut self,
+        path: &str,
+        data: T,
+        flags: NodeFlags,
+        provider: ProviderId,
+        priority: u32,
+    ) -> Result<NodeId, ProviderId> {
+        self.push_file_layer_from(self.root, path, data, flags, provider, priority)
+    }
+
+    pub fn push_delete_layer_from(
+        &mut self,
+        id: NodeId,
+        path: &str,
+        provider: ProviderId,
+        priority: u32,
+    ) -> Result<NodeId, ProviderId> {
+        self.upsert_layer_from(id, path, NodeFlags::NONE, |l| {
+            l.overlay_delete(provider, priority)
+        })
+    }
+
+    pub fn push_delete_layer(
+        &mut self,
+        path: &str,
+        provider: ProviderId,
+        priority: u32,
+    ) -> Result<NodeId, ProviderId> {
+        self.push_delete_layer_from(self.root, path, provider, priority)
+    }
+
+    pub fn remove_layer_from(
+        &mut self,
+        id: NodeId,
+        provider: ProviderId,
+        priority: u32,
+    ) -> Result<(), ProviderId> {
+        self.layers_of_mut(id).remove_layer(provider, priority)
+    }
+
+    pub fn remove_layer(&mut self, provider: ProviderId, priority: u32) -> Result<(), ProviderId> {
+        self.remove_layer_from(self.root, provider, priority)
+    }
+
+    pub fn pseudo_dir_all_from(&mut self, id: NodeId, path: &str) -> NodeId {
         let mut current = id;
         for component in components(path) {
-            current = self.create_dir_from(current, component);
+            current = self.pseudo_dir_from(current, component);
         }
         current
     }
 
-    pub fn create_dir_all(&mut self, path: &str) -> NodeId {
-        self.create_dir_all_from(self.root, path)
+    pub fn pseudo_dir_all(&mut self, path: &str) -> NodeId {
+        self.pseudo_dir_all_from(self.root, path)
     }
 
-    pub fn create_dir_from(&mut self, id: NodeId, name: &str) -> NodeId {
+    pub fn pseudo_dir_from(&mut self, id: NodeId, name: &str) -> NodeId {
         let parent = &self[id];
         if let Some(&child) = parent.children.get(name.as_uncased()) {
-            self[child].flags.set(NodeFlags::DIR, true);
             child
         } else {
             let child = VirtualNode {
                 name: name.into(),
-                flags: NodeFlags::DIR,
-                data: None,
+                flags: NodeFlags::PLACEHOLDER,
+                layers: LayerStack::new(),
                 parent: Some(id),
                 children: IndexMap::new(),
             };
@@ -375,30 +534,83 @@ impl<T> VirtualTree<T> {
         }
     }
 
-    pub fn create_dir(&mut self, name: &str) -> NodeId {
-        self.create_dir_from(self.root, name)
+    pub fn pseudo_dir(&mut self, name: &str) -> NodeId {
+        self.pseudo_dir_from(self.root, name)
     }
 }
 
 #[cfg(test)]
 pub mod tests {
-    use crate::tree::{NodeFlags, VirtualTree};
+    use crate::{
+        layer::ProviderId,
+        tree::{NodeFlags, VirtualTree},
+    };
 
     fn new_tree() -> VirtualTree<String> {
         let mut tree: VirtualTree<String> = VirtualTree::new();
 
-        tree.create_dir_all("data/meshes");
-        tree.push_file(
+        tree.pseudo_dir_all("data/meshes");
+
+        tree.push_file_layer(
+            "SkyrimSE.exe",
+            "base".into(),
+            NodeFlags::NONE,
+            ProviderId(0),
+            0,
+        )
+        .expect("invalid");
+
+        tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
-            Some("modA".into()),
+            "modA".into(),
             NodeFlags::NONE,
-        );
-        tree.push_file(
+            ProviderId(1),
+            1,
+        )
+        .expect("invalid");
+
+        tree.push_file_layer(
             "data/meshes/clutter.nif",
-            Some("modB".into()),
+            "modB".into(),
             NodeFlags::NONE,
-        );
-        tree.push_file("SkyrimSE.exe", Some("base".into()), NodeFlags::NONE);
+            ProviderId(2),
+            2,
+        )
+        .expect("invalid");
+
+        tree.push_file_layer(
+            "data/meshes/weapons/axe.nif",
+            "modA".into(),
+            NodeFlags::NONE,
+            ProviderId(1),
+            1,
+        )
+        .expect("invalid");
+
+        tree.push_delete_layer("data/meshes/weapons/axe.nif", ProviderId(3), 3)
+            .expect("invalid");
+
+        tree.push_delete_layer("data/meshes/weapons/custom", ProviderId(4), 4)
+            .expect("invalid");
+
+        tree.push_dir_layer(
+            "data/meshes/weapons/custom",
+            Some("modD".into()),
+            NodeFlags::NONE,
+            ProviderId(3),
+            3,
+        )
+        .expect("invalid");
+
+        tree.push_dir_layer(
+            "data/meshes/weapons/wooden",
+            Some("modD".into()),
+            NodeFlags::NONE,
+            ProviderId(3),
+            3,
+        )
+        .expect("invalid");
+
         tree
     }
 
@@ -407,10 +619,11 @@ pub mod tests {
         let tree = new_tree();
 
         assert_eq!(
-            tree[tree.find("data/meshes/weapons/sword.nif").unwrap()]
-                .data()
-                .unwrap(),
-            "modA"
+            tree.layers_of(tree.find("data/meshes/weapons/sword.nif").unwrap())
+                .top()
+                .unwrap()
+                .provider,
+            ProviderId(1)
         )
     }
 
@@ -489,9 +702,17 @@ pub mod tests {
     }
 
     #[test]
-    fn push_file_creates_intermediate_dirs() {
+    fn push_file_creates_pseudo_dirs() {
         let mut tree: VirtualTree<String> = VirtualTree::new();
-        let file = tree.push_file("a/b/c/d.txt", Some("payload".into()), NodeFlags::NONE);
+        let file = tree
+            .push_file_layer(
+                "a/b/c/d.txt",
+                "payload".into(),
+                NodeFlags::NONE,
+                ProviderId(0),
+                0,
+            )
+            .expect("invalid");
 
         assert_eq!(tree.data_of(file).unwrap(), "payload");
         assert!(tree.is_file_of(file));
@@ -501,13 +722,16 @@ pub mod tests {
     }
 
     #[test]
-    fn push_file_overwrites() {
+    fn push_file_higher_priority_overwrites() {
         let mut tree = new_tree();
-        tree.push_file(
+        tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
-            Some("modC".into()),
+            "modC".into(),
             NodeFlags::NONE,
-        );
+            ProviderId(3),
+            3,
+        )
+        .expect("invalid");
         assert_eq!(
             tree.data_of(tree.find("data/meshes/weapons/sword.nif").unwrap())
                 .unwrap(),
@@ -516,20 +740,47 @@ pub mod tests {
     }
 
     #[test]
-    fn push_file_type_mismatched_dir_replaced() {
+    fn push_dir_higher_priority_overwrites() {
         let mut tree = new_tree();
-        let file = tree.push_file("data/meshes", Some("now-a-file".into()), NodeFlags::NONE);
-        assert!(!tree.is_dir_of(file));
-        assert_eq!(tree.children_of(file).count(), 0);
-        assert_eq!(tree.data_of(file).unwrap(), "now-a-file");
+        let dir = tree
+            .push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, ProviderId(4), 4)
+            .expect("invalid");
+        tree.push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, ProviderId(3), 3)
+            .expect("invalid");
+        assert_eq!(tree.layers_of(dir).top_provider().unwrap(), ProviderId(4))
     }
 
     #[test]
-    fn push_directory_mismatched_file_becomes_dir() {
+    fn push_file_on_pseudo_dir_replaced() {
+        let mut tree = new_tree();
+        let file = tree
+            .push_file_layer(
+                "data/meshes",
+                "now-a-file".into(),
+                NodeFlags::NONE,
+                ProviderId(0),
+                0,
+            )
+            .expect("invalid");
+        assert!(!tree.is_dir_of(file));
+        assert_eq!(tree.data_of(file).unwrap(), "now-a-file");
+        assert_eq!(tree.layers_of(file).top().unwrap().provider, ProviderId(0));
+    }
+
+    #[test]
+    fn pseudo_dir_file_layer_stays_file() {
         let mut tree: VirtualTree<String> = VirtualTree::new();
-        tree.push_file("x/y.txt", Some("data".into()), NodeFlags::NONE);
-        tree.create_dir_all("x/y.txt");
-        assert!(tree.is_dir_of(tree.find("x/y.txt").unwrap()));
+        tree.push_file_layer("x/y.txt", "data".into(), NodeFlags::NONE, ProviderId(0), 0)
+            .expect("invalid");
+        tree.pseudo_dir_all("x/y.txt");
+        assert!(!tree.is_dir_of(tree.find("x/y.txt").unwrap()));
+    }
+
+    #[test]
+    fn pseudo_dir_remains_visible() {
+        let mut tree = new_tree();
+        let dir = tree.pseudo_dir_all("x/y/z");
+        assert!(tree.is_visible_of(dir))
     }
 
     #[test]
@@ -575,6 +826,7 @@ pub mod tests {
             .collect();
         assert_eq!(visited, vec!["data", "meshes", "weapons", "sword.nif"]);
     }
+
     #[test]
     fn walk_stops_first_missing_component() {
         let tree = new_tree();
@@ -591,4 +843,107 @@ pub mod tests {
         tree.remove_children_from(tree.find("").unwrap());
         assert_eq!(tree.children().count(), 0);
     }
+
+    #[test]
+    fn visible_child_not_deleted_file() {
+        let mut tree = new_tree();
+        tree.push_delete_layer("data/meshes/weapons/sword.nif", ProviderId(3), 3)
+            .expect("invalid");
+        let dir = tree.find("data/meshes/weapons").unwrap();
+        assert!(tree.visible_child_of(dir, "sword.nif").is_none());
+    }
+
+    #[test]
+    fn visible_children_of_excludes_deleted() {
+        let tree = new_tree();
+
+        let dir = tree.find("data/meshes/weapons").unwrap();
+        let visited: Vec<&str> = tree
+            .visible_children_of(dir)
+            .map(|c| tree.name_of(c))
+            .collect();
+        assert_eq!(visited, vec!["sword.nif", "wooden"])
+    }
+
+    #[test]
+    fn find_resolvable_ignores_missing_or_file_with_children() {
+        let mut tree = new_tree();
+        assert!(
+            tree.find_resolvable("data/meshes/weapons/axe.nif")
+                .is_none()
+        );
+        tree.push_file_layer(
+            "data/meshes/weapons",
+            "modD".into(),
+            NodeFlags::NONE,
+            ProviderId(3),
+            3,
+        )
+        .expect("invalid");
+        assert!(tree.is_file_of(tree.find_resolvable("data/meshes/weapons").unwrap()));
+        assert!(
+            tree.find_resolvable("data/meshes/weapons/sword.nif")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn walk_resolvable_stops_at_file_with_children() {
+        let mut tree = new_tree();
+        tree.push_file_layer(
+            "data/meshes/weapons",
+            "modD".into(),
+            NodeFlags::NONE,
+            ProviderId(3),
+            3,
+        )
+        .expect("invalid");
+        let visited: Vec<&str> = tree
+            .walk_resolvable("data/meshes/weapons/sword.nif")
+            .map(|c| tree.name_of(c))
+            .collect();
+        assert_eq!(visited, vec!["data", "meshes", "weapons"]);
+    }
+
+    #[test]
+    fn push_file_layer_multiple_providers_resolves_peels() {
+        let mut tree = new_tree();
+        tree.push_file_layer(
+            "data/meshes/weapons/sword.nif",
+            "modD".into(),
+            NodeFlags::NONE,
+            ProviderId(3),
+            3,
+        )
+        .expect("invalid");
+        tree.push_delete_layer("data/meshes/weapons/sword.nif", ProviderId(4), 4)
+            .expect("invalid");
+        tree.push_file_layer(
+            "data/meshes/weapons/sword.nif",
+            "modF".into(),
+            NodeFlags::NONE,
+            ProviderId(6),
+            6,
+        )
+        .expect("invalid");
+        tree.push_file_layer(
+            "data/meshes/weapons/sword.nif",
+            "modE".into(),
+            NodeFlags::NONE,
+            ProviderId(5),
+            5,
+        )
+        .expect("invalid");
+        let file = tree.find("data/meshes/weapons/sword.nif").unwrap();
+        assert!(tree.remove_layer_from(file, ProviderId(5), 5).is_ok());
+        assert_eq!(tree.data_of(file).unwrap(), "modF");
+        assert!(tree.remove_layer_from(file, ProviderId(6), 6).is_ok());
+        assert!(tree.remove_layer_from(file, ProviderId(6), 6).is_ok());
+        assert!(tree.data_of(file).is_none());
+        assert!(!tree.is_visible_of(file));
+        assert!(tree.remove_layer_from(file, ProviderId(4), 4).is_ok());
+        assert_eq!(tree.data_of(file).unwrap(), "modD");
+    }
+
+    // to-do: wildcard tests. dont forget to finish link.rs
 }
