@@ -7,7 +7,7 @@ use slotmap::{SlotMap, new_key_type};
 use uncased::{AsUncased, Uncased};
 
 use crate::{
-    layer::{LayerStack, ProviderId},
+    layer::{Layer, LayerStack, Priority, Provider},
     wildcard,
 };
 
@@ -387,16 +387,13 @@ impl<T> VirtualTree<T> {
         }
     }
 
-    fn upsert_layer_from<F>(
+    fn upsert_layer_from(
         &mut self,
         id: NodeId,
         path: &str,
         flags: NodeFlags,
-        f: F,
-    ) -> Result<NodeId, ProviderId>
-    where
-        F: FnOnce(&mut LayerStack<T>) -> Result<usize, ProviderId>,
-    {
+        f: impl FnOnce(&mut LayerStack<T>) -> usize,
+    ) -> NodeId {
         let mut current = id;
         let mut name: &str = "";
         for component in components(path) {
@@ -406,11 +403,11 @@ impl<T> VirtualTree<T> {
             name = component;
         }
         if name.is_empty() {
-            return Ok(current);
+            return current;
         }
         if let Some(&next) = self[current].children.get(name.as_uncased()) {
-            f(self.layers_of_mut(next))?;
-            Ok(next)
+            f(self.layers_of_mut(next));
+            next
         } else {
             let mut child = VirtualNode {
                 name: name.into(),
@@ -419,8 +416,8 @@ impl<T> VirtualTree<T> {
                 parent: Some(current),
                 children: IndexMap::new(),
             };
-            f(child.layers_mut())?;
-            Ok(self.push_from(current, child))
+            f(child.layers_mut());
+            self.push_from(current, child)
         }
     }
 
@@ -430,10 +427,10 @@ impl<T> VirtualTree<T> {
         path: &str,
         data: Option<T>,
         flags: NodeFlags,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<NodeId, ProviderId> {
-        self.upsert_layer_from(id, path, flags, |l| l.overlay_dir(provider, priority, data))
+        provider: &Provider,
+        priority: Priority,
+    ) -> NodeId {
+        self.upsert_layer_from(id, path, flags, |l| l.overlay_dir(provider, data, priority))
     }
 
     pub fn push_dir_layer(
@@ -441,9 +438,9 @@ impl<T> VirtualTree<T> {
         path: &str,
         data: Option<T>,
         flags: NodeFlags,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<NodeId, ProviderId> {
+        provider: &Provider,
+        priority: Priority,
+    ) -> NodeId {
         self.push_dir_layer_from(self.root, path, data, flags, provider, priority)
     }
 
@@ -453,11 +450,11 @@ impl<T> VirtualTree<T> {
         path: &str,
         data: T,
         flags: NodeFlags,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<NodeId, ProviderId> {
+        provider: &Provider,
+        priority: Priority,
+    ) -> NodeId {
         self.upsert_layer_from(id, path, flags, |l| {
-            l.overlay_file(provider, priority, data)
+            l.overlay_file(provider, data, priority)
         })
     }
 
@@ -466,9 +463,9 @@ impl<T> VirtualTree<T> {
         path: &str,
         data: T,
         flags: NodeFlags,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<NodeId, ProviderId> {
+        provider: &Provider,
+        priority: Priority,
+    ) -> NodeId {
         self.push_file_layer_from(self.root, path, data, flags, provider, priority)
     }
 
@@ -476,9 +473,9 @@ impl<T> VirtualTree<T> {
         &mut self,
         id: NodeId,
         path: &str,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<NodeId, ProviderId> {
+        provider: &Provider,
+        priority: Priority,
+    ) -> NodeId {
         self.upsert_layer_from(id, path, NodeFlags::NONE, |l| {
             l.overlay_delete(provider, priority)
         })
@@ -487,22 +484,22 @@ impl<T> VirtualTree<T> {
     pub fn push_delete_layer(
         &mut self,
         path: &str,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<NodeId, ProviderId> {
+        provider: &Provider,
+        priority: Priority,
+    ) -> NodeId {
         self.push_delete_layer_from(self.root, path, provider, priority)
     }
 
     pub fn remove_layer_from(
         &mut self,
         id: NodeId,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<(), ProviderId> {
+        provider: &Provider,
+        priority: &Priority,
+    ) -> Option<Layer<T>> {
         self.layers_of_mut(id).remove_layer(provider, priority)
     }
 
-    pub fn remove_layer(&mut self, provider: ProviderId, priority: u32) -> Result<(), ProviderId> {
+    pub fn remove_layer(&mut self, provider: &Provider, priority: &Priority) -> Option<Layer<T>> {
         self.remove_layer_from(self.root, provider, priority)
     }
 
@@ -542,11 +539,29 @@ impl<T> VirtualTree<T> {
 #[cfg(test)]
 pub mod tests {
     use crate::{
-        layer::ProviderId,
+        layer::{Priority, Provider},
         tree::{NodeFlags, VirtualTree},
     };
+    fn new_providers() -> Vec<(Provider, Priority)> {
+        let mut vec = Vec::new();
+        let mut priority = Priority::first();
+        vec.push((Provider("base".into()), priority.clone()));
+        priority = priority.after();
+        vec.push((Provider("modA".into()), priority.clone()));
+        priority = priority.after();
+        vec.push((Provider("modB".into()), priority.clone()));
+        priority = priority.after();
+        vec.push((Provider("modC".into()), priority.clone()));
+        priority = priority.after();
+        vec.push((Provider("modD".into()), priority.clone()));
+        priority = priority.after();
+        vec.push((Provider("modE".into()), priority.clone()));
+        priority = priority.after();
+        vec.push((Provider("modF".into()), priority.clone()));
+        vec
+    }
 
-    fn new_tree() -> VirtualTree<String> {
+    fn new_tree(providers: &Vec<(Provider, Priority)>) -> VirtualTree<String> {
         let mut tree: VirtualTree<String> = VirtualTree::new();
 
         tree.pseudo_dir_all("data/meshes");
@@ -555,25 +570,23 @@ pub mod tests {
             "SkyrimSE.exe",
             "base".into(),
             NodeFlags::NONE,
-            ProviderId(0),
-            0,
-        )
-        .expect("invalid");
+            &providers[0].0,
+            providers[0].1.clone(),
+        );
 
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modA".into(),
             NodeFlags::NONE,
-            ProviderId(1),
-            1,
-        )
-        .expect("invalid");
+            &providers[1].0,
+            providers[1].1.clone(),
+        );
 
         tree.push_file_layer(
             "data/meshes/clutter.nif",
             "modB".into(),
             NodeFlags::NONE,
-            ProviderId(2),
+            Provider(2),
             2,
         )
         .expect("invalid");
@@ -582,22 +595,22 @@ pub mod tests {
             "data/meshes/weapons/axe.nif",
             "modA".into(),
             NodeFlags::NONE,
-            ProviderId(1),
+            Provider(1),
             1,
         )
         .expect("invalid");
 
-        tree.push_delete_layer("data/meshes/weapons/axe.nif", ProviderId(3), 3)
+        tree.push_delete_layer("data/meshes/weapons/axe.nif", Provider(3), 3)
             .expect("invalid");
 
-        tree.push_delete_layer("data/meshes/weapons/custom", ProviderId(4), 4)
+        tree.push_delete_layer("data/meshes/weapons/custom", Provider(4), 4)
             .expect("invalid");
 
         tree.push_dir_layer(
             "data/meshes/weapons/custom",
             Some("modD".into()),
             NodeFlags::NONE,
-            ProviderId(3),
+            Provider(3),
             3,
         )
         .expect("invalid");
@@ -606,7 +619,7 @@ pub mod tests {
             "data/meshes/weapons/wooden",
             Some("modD".into()),
             NodeFlags::NONE,
-            ProviderId(3),
+            Provider(3),
             3,
         )
         .expect("invalid");
@@ -623,7 +636,7 @@ pub mod tests {
                 .top()
                 .unwrap()
                 .provider,
-            ProviderId(1)
+            Provider(1)
         )
     }
 
@@ -709,7 +722,7 @@ pub mod tests {
                 "a/b/c/d.txt",
                 "payload".into(),
                 NodeFlags::NONE,
-                ProviderId(0),
+                Provider(0),
                 0,
             )
             .expect("invalid");
@@ -728,7 +741,7 @@ pub mod tests {
             "data/meshes/weapons/sword.nif",
             "modC".into(),
             NodeFlags::NONE,
-            ProviderId(3),
+            Provider(3),
             3,
         )
         .expect("invalid");
@@ -743,11 +756,11 @@ pub mod tests {
     fn push_dir_higher_priority_overwrites() {
         let mut tree = new_tree();
         let dir = tree
-            .push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, ProviderId(4), 4)
+            .push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, Provider(4), 4)
             .expect("invalid");
-        tree.push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, ProviderId(3), 3)
+        tree.push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, Provider(3), 3)
             .expect("invalid");
-        assert_eq!(tree.layers_of(dir).top_provider().unwrap(), ProviderId(4))
+        assert_eq!(tree.layers_of(dir).top_provider().unwrap(), Provider(4))
     }
 
     #[test]
@@ -758,19 +771,19 @@ pub mod tests {
                 "data/meshes",
                 "now-a-file".into(),
                 NodeFlags::NONE,
-                ProviderId(0),
+                Provider(0),
                 0,
             )
             .expect("invalid");
         assert!(!tree.is_dir_of(file));
         assert_eq!(tree.data_of(file).unwrap(), "now-a-file");
-        assert_eq!(tree.layers_of(file).top().unwrap().provider, ProviderId(0));
+        assert_eq!(tree.layers_of(file).top().unwrap().provider, Provider(0));
     }
 
     #[test]
     fn pseudo_dir_file_layer_stays_file() {
         let mut tree: VirtualTree<String> = VirtualTree::new();
-        tree.push_file_layer("x/y.txt", "data".into(), NodeFlags::NONE, ProviderId(0), 0)
+        tree.push_file_layer("x/y.txt", "data".into(), NodeFlags::NONE, Provider(0), 0)
             .expect("invalid");
         tree.pseudo_dir_all("x/y.txt");
         assert!(!tree.is_dir_of(tree.find("x/y.txt").unwrap()));
@@ -847,7 +860,7 @@ pub mod tests {
     #[test]
     fn visible_child_not_deleted_file() {
         let mut tree = new_tree();
-        tree.push_delete_layer("data/meshes/weapons/sword.nif", ProviderId(3), 3)
+        tree.push_delete_layer("data/meshes/weapons/sword.nif", Provider(3), 3)
             .expect("invalid");
         let dir = tree.find("data/meshes/weapons").unwrap();
         assert!(tree.visible_child_of(dir, "sword.nif").is_none());
@@ -876,7 +889,7 @@ pub mod tests {
             "data/meshes/weapons",
             "modD".into(),
             NodeFlags::NONE,
-            ProviderId(3),
+            Provider(3),
             3,
         )
         .expect("invalid");
@@ -894,7 +907,7 @@ pub mod tests {
             "data/meshes/weapons",
             "modD".into(),
             NodeFlags::NONE,
-            ProviderId(3),
+            Provider(3),
             3,
         )
         .expect("invalid");
@@ -912,17 +925,17 @@ pub mod tests {
             "data/meshes/weapons/sword.nif",
             "modD".into(),
             NodeFlags::NONE,
-            ProviderId(3),
+            Provider(3),
             3,
         )
         .expect("invalid");
-        tree.push_delete_layer("data/meshes/weapons/sword.nif", ProviderId(4), 4)
+        tree.push_delete_layer("data/meshes/weapons/sword.nif", Provider(4), 4)
             .expect("invalid");
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modF".into(),
             NodeFlags::NONE,
-            ProviderId(6),
+            Provider(6),
             6,
         )
         .expect("invalid");
@@ -930,18 +943,18 @@ pub mod tests {
             "data/meshes/weapons/sword.nif",
             "modE".into(),
             NodeFlags::NONE,
-            ProviderId(5),
+            Provider(5),
             5,
         )
         .expect("invalid");
         let file = tree.find("data/meshes/weapons/sword.nif").unwrap();
-        assert!(tree.remove_layer_from(file, ProviderId(5), 5).is_ok());
+        assert!(tree.remove_layer_from(file, Provider(5), 5).is_ok());
         assert_eq!(tree.data_of(file).unwrap(), "modF");
-        assert!(tree.remove_layer_from(file, ProviderId(6), 6).is_ok());
-        assert!(tree.remove_layer_from(file, ProviderId(6), 6).is_ok());
+        assert!(tree.remove_layer_from(file, Provider(6), 6).is_ok());
+        assert!(tree.remove_layer_from(file, Provider(6), 6).is_ok());
         assert!(tree.data_of(file).is_none());
         assert!(!tree.is_visible_of(file));
-        assert!(tree.remove_layer_from(file, ProviderId(4), 4).is_ok());
+        assert!(tree.remove_layer_from(file, Provider(4), 4).is_ok());
         assert_eq!(tree.data_of(file).unwrap(), "modD");
     }
 

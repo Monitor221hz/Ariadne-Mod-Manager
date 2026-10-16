@@ -87,6 +87,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "camino",
+ "fractional_index",
  "indexmap",
  "pathdiff",
  "slotmap",
@@ -499,6 +500,15 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fractional_index"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce01fad85c73f947e62a39152c7b0f785af7f44859da36e421c42a3023bcbe3a"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "futures-core"

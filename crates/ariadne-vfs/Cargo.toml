@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 bitflags = "2.13.2"
 camino = "1.2.6"
+fractional_index = "2.0.2"
 indexmap = "2.14.2"
 pathdiff = { version = "0.2.3", features = ["camino"] }
 slotmap = "1.1.1"

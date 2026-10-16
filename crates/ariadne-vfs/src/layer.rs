@@ -1,7 +1,45 @@
+use std::sync::Arc;
+
+use fractional_index::FractionalIndex;
+
 use smallvec::SmallVec;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct ProviderId(pub u32);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Provider(pub Arc<str>);
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Priority {
+    index: Arc<FractionalIndex>,
+}
+
+impl From<Arc<FractionalIndex>> for Priority {
+    fn from(value: Arc<FractionalIndex>) -> Self {
+        Priority { index: value }
+    }
+}
+impl From<FractionalIndex> for Priority {
+    fn from(value: FractionalIndex) -> Self {
+        Priority {
+            index: value.into(),
+        }
+    }
+}
+impl Priority {
+    pub fn first() -> Self {
+        FractionalIndex::default().into()
+    }
+    pub fn after(&self) -> Self {
+        FractionalIndex::new_after(&self.index).into()
+    }
+    pub fn before(&self) -> Self {
+        FractionalIndex::new_before(&self.index).into()
+    }
+    pub fn between(a: &Self, b: &Self) -> Self {
+        FractionalIndex::new_between(&a.index, &b.index)
+            .expect("a < b")
+            .into()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayerRole<T> {
@@ -12,7 +50,8 @@ pub enum LayerRole<T> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layer<T> {
-    pub provider: ProviderId,
+    pub provider: Provider,
+    pub priority: Priority,
     pub role: LayerRole<T>,
 }
 
@@ -48,8 +87,20 @@ impl<T> LayerStack<T> {
         Some(&self.top()?.role)
     }
 
-    pub fn top_provider(&self) -> Option<ProviderId> {
-        Some(self.top()?.provider)
+    pub fn top_provider(&self) -> Option<&Provider> {
+        Some(&self.top()?.provider)
+    }
+
+    pub fn top_priority(&self) -> Option<&Priority> {
+        Some(&self.top()?.priority)
+    }
+
+    pub fn top_provider_owned(&self) -> Option<Provider> {
+        Some(self.top()?.provider.clone())
+    }
+
+    pub fn top_priority_owned(&self) -> Option<Priority> {
+        Some(self.top()?.priority.clone())
     }
 
     pub fn is_top_dir(&self) -> bool {
@@ -78,82 +129,60 @@ impl<T> LayerStack<T> {
     // rank_of:    SecondaryMap<ProviderId, u32>,       // fn rank of
     fn upsert_layer(
         &mut self,
-        provider: ProviderId,
+        provider: &Provider,
         role: LayerRole<T>,
-        rank: impl Fn(ProviderId) -> u32,
+        priority: Priority,
     ) -> usize {
-        let new_rank = rank(provider);
-
-        match self
-            .layers
-            .binary_search_by(|l| rank(l.provider).cmp(&new_rank))
-        {
+        match self.layers.binary_search_by(|l| l.priority.cmp(&priority)) {
             Ok(i) => {
+                assert_eq!(&self.layers[i].provider, provider);
                 self.layers[i].role = role;
                 i
             }
             Err(i) => {
-                self.layers.insert(i, Layer { provider, role });
+                self.layers.insert(
+                    i,
+                    Layer {
+                        provider: provider.clone(),
+                        role,
+                        priority,
+                    },
+                );
                 i
             }
         }
-        // match self.layers.binary_search_by_key(&priority, |l| l.priority) {
-        //     Ok(i) if self.layers[i].provider == provider => {
-        //         self.layers[i].role = role;
-        //         return Ok(i);
-        //     }
-        //     Ok(i) => return Err(self.layers[i].provider),
-        //     Err(i) => {
-        //         self.layers.insert(
-        //             i,
-        //             Layer {
-        //                 provider,
-        //                 priority,
-        //                 role,
-        //             },
-        //         );
-        //         return Ok(i);
-        //     }
-        // }
     }
 
-    pub fn overlay_file(
-        &mut self,
-        provider: ProviderId,
-        data: T,
-        rank: impl Fn(ProviderId) -> usize,
-    ) -> usize {
-        self.upsert_layer(provider, LayerRole::File(data), rank)
+    pub fn overlay_file(&mut self, provider: &Provider, data: T, priority: Priority) -> usize {
+        self.upsert_layer(provider, LayerRole::File(data), priority)
     }
 
     pub fn overlay_dir(
         &mut self,
-        provider: ProviderId,
+        provider: &Provider,
         data: Option<T>,
-        rank: impl Fn(ProviderId) -> usize,
+        priority: Priority,
     ) -> usize {
-        self.upsert_layer(provider, LayerRole::Dir(data), rank)
+        self.upsert_layer(provider, LayerRole::Dir(data), priority)
     }
 
-    pub fn overlay_delete(
-        &mut self,
-        provider: ProviderId,
-        priority: u32,
-    ) -> Result<usize, ProviderId> {
-        self.upsert_layer(provider, priority, LayerRole::Delete)
+    pub fn overlay_delete(&mut self, provider: &Provider, priority: Priority) -> usize {
+        self.upsert_layer(provider, LayerRole::Delete, priority)
     }
 
-    pub fn remove_layer(&mut self, provider: ProviderId, priority: u32) -> Result<(), ProviderId> {
-        match self.layers.binary_search_by_key(&priority, |l| l.priority) {
-            Ok(i) if self.layers[i].provider == provider => {
-                self.layers.remove(i);
-                return Ok(());
+    pub fn remove_layer(&mut self, provider: &Provider, priority: &Priority) -> Option<Layer<T>> {
+        match self.layers.binary_search_by(|l| l.priority.cmp(priority)) {
+            Ok(i) => {
+                assert_eq!(&self.layers[i].provider, provider);
+                Some(self.layers.remove(i))
             }
-            Ok(i) => return Err(self.layers[i].provider),
-            Err(_) => {
-                return Ok(());
-            }
+            Err(_) => None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn remove_top_layer(&mut self) -> Layer<T> {
+        self.layers.remove(self.layers.len() - 1)
     }
 }
 
@@ -165,36 +194,27 @@ impl<T> Default for LayerStack<T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::layer::{LayerStack, ProviderId};
+    use crate::layer::{LayerStack, Priority, Provider};
 
     fn new_stack() -> LayerStack<String> {
         let mut stack = LayerStack::new();
+        let mod_a = Provider("modA".into());
+        let mod_b = Provider("modB".into());
+        stack.overlay_file(&mod_a, "modA".into(), Priority::first());
+        stack.overlay_delete(&mod_b, stack.top_priority().unwrap().after());
+        stack.overlay_file(&mod_b, "modB".into(), stack.top_priority().unwrap().after());
         stack
-            .overlay_file(ProviderId(0), 0, "modA".into())
-            .expect("invalid");
-        stack.overlay_delete(ProviderId(1), 1).expect("invalid");
-        stack
-            .overlay_file(ProviderId(2), 2, "modB".into())
-            .expect("invalid");
-        stack
-    }
-
-    #[test]
-    fn overlay_different_providers_same_priority_errs() {
-        let mut stack = new_stack();
-        assert!(
-            stack
-                .overlay_file(ProviderId(3), 2, "modC".into())
-                .is_err_and(|c| c == ProviderId(2))
-        );
     }
 
     #[test]
     fn overlay_same_providers_same_priority_replaces() {
         let mut stack = new_stack();
-        stack
-            .overlay_file(ProviderId(2), 2, "modB_NEW".into())
-            .expect("invalid");
+        let mod_b = stack.top_provider_owned().unwrap();
+        stack.overlay_file(
+            &mod_b,
+            "modB_NEW".into(),
+            stack.top_priority_owned().unwrap(),
+        );
         assert_eq!(stack.len(), 3);
         assert_eq!(stack.top_data().unwrap(), "modB_NEW");
     }
@@ -202,26 +222,26 @@ mod tests {
     #[test]
     fn overlay_priorities_out_of_order_stay_sorted() {
         let mut stack = new_stack();
-        stack
-            .overlay_file(ProviderId(999), 999, "999".into())
-            .expect("invalid");
-        stack
-            .overlay_file(ProviderId(42), 42, "The answer of life".into())
-            .expect("invalid");
-        stack
-            .overlay_file(ProviderId(67), 67, "sixSEVEN".into())
-            .expect("invalid");
+        let mod999 = Provider("mod999".into());
+        let mod42 = Provider("mod42".into());
+        let mod67 = Provider("mod67".into());
+        let prio42 = stack.top_priority().unwrap().after();
+        let prio67 = prio42.after();
+        let prio999 = prio67.after();
+        stack.overlay_file(&mod999, "999".into(), prio999);
+        stack.overlay_file(&mod42, "The answer of life".into(), prio42);
+        stack.overlay_file(&mod67, "sixSEVEN".into(), prio67);
         assert_eq!(stack.top_data().unwrap(), "999");
-        assert_eq!(stack.top_provider().unwrap(), ProviderId(999));
+        assert_eq!(stack.top_provider_owned().unwrap(), mod999);
     }
 
     #[test]
     fn peel_layers_remains_hidden_or_visible() {
         let mut stack = new_stack();
         assert!(stack.top_visible());
-        stack.remove_layer(ProviderId(2), 2).expect("invalid");
+        stack.remove_top_layer();
         assert!(!stack.top_visible());
-        stack.remove_layer(ProviderId(1), 1).expect("invalid");
+        stack.remove_top_layer();
         assert!(stack.top_visible());
     }
 
@@ -229,9 +249,9 @@ mod tests {
     fn peel_layers_data_consistent() {
         let mut stack = new_stack();
         assert_eq!(stack.top_data().unwrap(), "modB");
-        stack.remove_layer(ProviderId(2), 2).expect("invalid");
+        stack.remove_top_layer();
         assert!(stack.top_data().is_none());
-        stack.remove_layer(ProviderId(1), 1).expect("invalid");
+        stack.remove_top_layer();
         assert_eq!(stack.top_data().unwrap(), "modA");
     }
 
