@@ -561,88 +561,93 @@ pub mod tests {
         vec
     }
 
-    fn new_tree(providers: &Vec<(Provider, Priority)>) -> VirtualTree<String> {
+    fn new_tree(providers: &[(Provider, Priority)]) -> VirtualTree<String> {
         let mut tree: VirtualTree<String> = VirtualTree::new();
 
         tree.pseudo_dir_all("data/meshes");
+        let (provider, priority) = &providers[0];
+        let (provider_a, priority_a) = &providers[1];
+        let (provider_b, priority_b) = &providers[2];
+        let (provider_c, priority_c) = &providers[3];
+        let (provider_d, priority_d) = &providers[4];
 
         tree.push_file_layer(
             "SkyrimSE.exe",
             "base".into(),
             NodeFlags::NONE,
-            &providers[0].0,
-            providers[0].1.clone(),
+            provider,
+            priority.clone(),
         );
 
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modA".into(),
             NodeFlags::NONE,
-            &providers[1].0,
-            providers[1].1.clone(),
+            provider_a,
+            priority_a.clone(),
         );
 
         tree.push_file_layer(
             "data/meshes/clutter.nif",
             "modB".into(),
             NodeFlags::NONE,
-            Provider(2),
-            2,
-        )
-        .expect("invalid");
+            provider_b,
+            priority_b.clone(),
+        );
 
         tree.push_file_layer(
             "data/meshes/weapons/axe.nif",
             "modA".into(),
             NodeFlags::NONE,
-            Provider(1),
-            1,
-        )
-        .expect("invalid");
+            provider_a,
+            priority_a.clone(),
+        );
 
-        tree.push_delete_layer("data/meshes/weapons/axe.nif", Provider(3), 3)
-            .expect("invalid");
+        tree.push_delete_layer(
+            "data/meshes/weapons/axe.nif",
+            provider_c,
+            priority_c.clone(),
+        );
 
-        tree.push_delete_layer("data/meshes/weapons/custom", Provider(4), 4)
-            .expect("invalid");
+        tree.push_delete_layer("data/meshes/weapons/custom", provider_d, priority_d.clone());
 
         tree.push_dir_layer(
             "data/meshes/weapons/custom",
             Some("modD".into()),
             NodeFlags::NONE,
-            Provider(3),
-            3,
-        )
-        .expect("invalid");
+            provider_c,
+            priority_c.clone(),
+        );
 
         tree.push_dir_layer(
             "data/meshes/weapons/wooden",
             Some("modD".into()),
             NodeFlags::NONE,
-            Provider(3),
-            3,
-        )
-        .expect("invalid");
+            provider_c,
+            priority_c.clone(),
+        );
 
         tree
     }
 
     #[test]
     fn find_deep_resolves() {
-        let tree = new_tree();
-
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        let provider_a = &providers[1].0;
         assert_eq!(
             tree.layers_of(tree.find("data/meshes/weapons/sword.nif").unwrap())
                 .top()
                 .unwrap()
                 .provider,
-            Provider(1)
+            provider_a.clone()
         )
     }
 
     #[test]
     fn find_ascii_case_insensitive() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         assert_eq!(
             tree.data_of(tree.find("DATA/meshes/wEaPoNs/Sword.NIF").unwrap())
                 .unwrap(),
@@ -652,7 +657,8 @@ pub mod tests {
 
     #[test]
     fn find_separator_agnostic() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         assert_eq!(
             tree.data_of(tree.find("data\\meshes\\weapons\\sword.nif").unwrap())
                 .unwrap(),
@@ -672,7 +678,8 @@ pub mod tests {
 
     #[test]
     fn find_missing_returns_none() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         assert!(tree.find("data/meshes/missing").is_none());
         assert!(tree.find("data/meshes/missing/sword.nif/000.bin").is_none());
         assert!(tree.find("data/meshes/weapons/mace.nif").is_none());
@@ -680,13 +687,15 @@ pub mod tests {
 
     #[test]
     fn find_empty_returns_root() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         assert_eq!(tree.find("").unwrap(), tree.root);
     }
 
     #[test]
     fn path_of_builds_path() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         assert_eq!(tree.path_of(tree.child("data").unwrap()), "data");
         assert_eq!(
             tree.path_of(
@@ -705,10 +714,11 @@ pub mod tests {
 
     #[test]
     fn children_iter_sorted() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         assert_eq!(
             tree.children_of(tree.find("data/meshes").unwrap())
-                .map(|c| tree[c].name.to_string())
+                .map(|c| tree.name_of(c).to_string())
                 .collect::<Vec<String>>(),
             vec!["clutter.nif", "weapons"]
         )
@@ -716,16 +726,16 @@ pub mod tests {
 
     #[test]
     fn push_file_creates_pseudo_dirs() {
+        let providers = new_providers();
         let mut tree: VirtualTree<String> = VirtualTree::new();
-        let file = tree
-            .push_file_layer(
-                "a/b/c/d.txt",
-                "payload".into(),
-                NodeFlags::NONE,
-                Provider(0),
-                0,
-            )
-            .expect("invalid");
+        let (provider, priority) = &providers[0];
+        let file = tree.push_file_layer(
+            "a/b/c/d.txt",
+            "payload".into(),
+            NodeFlags::NONE,
+            provider,
+            priority.clone(),
+        );
 
         assert_eq!(tree.data_of(file).unwrap(), "payload");
         assert!(tree.is_file_of(file));
@@ -736,15 +746,16 @@ pub mod tests {
 
     #[test]
     fn push_file_higher_priority_overwrites() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        let (provider_c, priority_c) = &providers[3];
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modC".into(),
             NodeFlags::NONE,
-            Provider(3),
-            3,
-        )
-        .expect("invalid");
+            provider_c,
+            priority_c.clone(),
+        );
         assert_eq!(
             tree.data_of(tree.find("data/meshes/weapons/sword.nif").unwrap())
                 .unwrap(),
@@ -754,51 +765,72 @@ pub mod tests {
 
     #[test]
     fn push_dir_higher_priority_overwrites() {
-        let mut tree = new_tree();
-        let dir = tree
-            .push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, Provider(4), 4)
-            .expect("invalid");
-        tree.push_dir_layer("data/meshes/armor", None, NodeFlags::NONE, Provider(3), 3)
-            .expect("invalid");
-        assert_eq!(tree.layers_of(dir).top_provider().unwrap(), Provider(4))
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        let (provider_c, priority_c) = &providers[3];
+        let (provider_d, priority_d) = &providers[4];
+        let dir = tree.push_dir_layer(
+            "data/meshes/armor",
+            None,
+            NodeFlags::NONE,
+            provider_d,
+            priority_d.clone(),
+        );
+        tree.push_dir_layer(
+            "data/meshes/armor",
+            None,
+            NodeFlags::NONE,
+            provider_c,
+            priority_c.clone(),
+        );
+        assert_eq!(tree.layers_of(dir).top_provider().unwrap(), provider_d)
     }
 
     #[test]
     fn push_file_on_pseudo_dir_replaced() {
-        let mut tree = new_tree();
-        let file = tree
-            .push_file_layer(
-                "data/meshes",
-                "now-a-file".into(),
-                NodeFlags::NONE,
-                Provider(0),
-                0,
-            )
-            .expect("invalid");
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        let (provider, priority) = &providers[0];
+        let file = tree.push_file_layer(
+            "data/meshes",
+            "now-a-file".into(),
+            NodeFlags::NONE,
+            provider,
+            priority.clone(),
+        );
         assert!(!tree.is_dir_of(file));
         assert_eq!(tree.data_of(file).unwrap(), "now-a-file");
-        assert_eq!(tree.layers_of(file).top().unwrap().provider, Provider(0));
+        assert_eq!(tree.layers_of(file).top_provider().unwrap(), provider);
     }
 
     #[test]
     fn pseudo_dir_file_layer_stays_file() {
+        let providers = new_providers();
         let mut tree: VirtualTree<String> = VirtualTree::new();
-        tree.push_file_layer("x/y.txt", "data".into(), NodeFlags::NONE, Provider(0), 0)
-            .expect("invalid");
+        let (provider, priority) = &providers[0];
+        tree.push_file_layer(
+            "x/y.txt",
+            "data".into(),
+            NodeFlags::NONE,
+            provider,
+            priority.clone(),
+        );
         tree.pseudo_dir_all("x/y.txt");
         assert!(!tree.is_dir_of(tree.find("x/y.txt").unwrap()));
     }
 
     #[test]
     fn pseudo_dir_remains_visible() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
         let dir = tree.pseudo_dir_all("x/y/z");
         assert!(tree.is_visible_of(dir))
     }
 
     #[test]
     fn child_queries_direct_children_only() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         let node = tree
             .child_of(
                 tree.child_of(tree.child("data").unwrap(), "meshes")
@@ -815,7 +847,8 @@ pub mod tests {
 
     #[test]
     fn remove_from_removes_subtree() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
         assert!(tree.remove("data").is_some());
         assert!(tree.find("data/meshes").is_none());
         assert!(tree.find("data/meshes/weapons").is_none());
@@ -825,14 +858,16 @@ pub mod tests {
 
     #[test]
     fn remove_path_returns_removes() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
         assert!(tree.remove_path("data/meshes/weapons/sword.nif").is_some());
         assert!(tree.find("data/meshes/weapons/sword.nif").is_none());
     }
 
     #[test]
     fn walk_in_order() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         let visited: Vec<&str> = tree
             .walk("data/meshes/weapons/sword.nif")
             .map(|c| tree.name_of(c))
@@ -842,7 +877,8 @@ pub mod tests {
 
     #[test]
     fn walk_stops_first_missing_component() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
         let visited: Vec<&str> = tree
             .walk("data/meshes/nothing/sword.nif")
             .map(|c| tree.name_of(c))
@@ -852,23 +888,30 @@ pub mod tests {
 
     #[test]
     fn remove_children_removes_all_children() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
         tree.remove_children_from(tree.find("").unwrap());
         assert_eq!(tree.children().count(), 0);
     }
 
     #[test]
     fn visible_child_not_deleted_file() {
-        let mut tree = new_tree();
-        tree.push_delete_layer("data/meshes/weapons/sword.nif", Provider(3), 3)
-            .expect("invalid");
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        let (provider_c, priority_c) = &providers[3];
+        tree.push_delete_layer(
+            "data/meshes/weapons/sword.nif",
+            provider_c,
+            priority_c.clone(),
+        );
         let dir = tree.find("data/meshes/weapons").unwrap();
         assert!(tree.visible_child_of(dir, "sword.nif").is_none());
     }
 
     #[test]
     fn visible_children_of_excludes_deleted() {
-        let tree = new_tree();
+        let providers = new_providers();
+        let tree = new_tree(&providers);
 
         let dir = tree.find("data/meshes/weapons").unwrap();
         let visited: Vec<&str> = tree
@@ -880,19 +923,20 @@ pub mod tests {
 
     #[test]
     fn find_resolvable_ignores_missing_or_file_with_children() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        let (provider_c, priority_c) = &providers[3];
         assert!(
             tree.find_resolvable("data/meshes/weapons/axe.nif")
                 .is_none()
         );
         tree.push_file_layer(
             "data/meshes/weapons",
-            "modD".into(),
+            "modC".into(),
             NodeFlags::NONE,
-            Provider(3),
-            3,
-        )
-        .expect("invalid");
+            provider_c,
+            priority_c.clone(),
+        );
         assert!(tree.is_file_of(tree.find_resolvable("data/meshes/weapons").unwrap()));
         assert!(
             tree.find_resolvable("data/meshes/weapons/sword.nif")
@@ -902,15 +946,16 @@ pub mod tests {
 
     #[test]
     fn walk_resolvable_stops_at_file_with_children() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        let (provider_c, priority_c) = &providers[3];
         tree.push_file_layer(
             "data/meshes/weapons",
-            "modD".into(),
+            "modC".into(),
             NodeFlags::NONE,
-            Provider(3),
-            3,
-        )
-        .expect("invalid");
+            provider_c,
+            priority_c.clone(),
+        );
         let visited: Vec<&str> = tree
             .walk_resolvable("data/meshes/weapons/sword.nif")
             .map(|c| tree.name_of(c))
@@ -920,42 +965,59 @@ pub mod tests {
 
     #[test]
     fn push_file_layer_multiple_providers_resolves_peels() {
-        let mut tree = new_tree();
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        let (provider_c, priority_c) = &providers[3];
+        let (provider_d, priority_d) = &providers[4];
+        let (provider_e, priority_e) = &providers[5];
+        let (provider_f, priority_f) = &providers[6];
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
-            "modD".into(),
+            "modC".into(),
             NodeFlags::NONE,
-            Provider(3),
-            3,
-        )
-        .expect("invalid");
-        tree.push_delete_layer("data/meshes/weapons/sword.nif", Provider(4), 4)
-            .expect("invalid");
+            provider_c,
+            priority_c.clone(),
+        );
+        tree.push_delete_layer(
+            "data/meshes/weapons/sword.nif",
+            provider_d,
+            priority_d.clone(),
+        );
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modF".into(),
             NodeFlags::NONE,
-            Provider(6),
-            6,
-        )
-        .expect("invalid");
+            provider_f,
+            priority_f.clone(),
+        );
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modE".into(),
             NodeFlags::NONE,
-            Provider(5),
-            5,
-        )
-        .expect("invalid");
+            provider_e,
+            priority_e.clone(),
+        );
         let file = tree.find("data/meshes/weapons/sword.nif").unwrap();
-        assert!(tree.remove_layer_from(file, Provider(5), 5).is_ok());
+        assert!(
+            tree.remove_layer_from(file, provider_e, priority_e)
+                .is_some()
+        );
         assert_eq!(tree.data_of(file).unwrap(), "modF");
-        assert!(tree.remove_layer_from(file, Provider(6), 6).is_ok());
-        assert!(tree.remove_layer_from(file, Provider(6), 6).is_ok());
+        assert!(
+            tree.remove_layer_from(file, provider_f, priority_f)
+                .is_some()
+        );
+        assert!(
+            tree.remove_layer_from(file, provider_f, priority_f)
+                .is_none()
+        );
         assert!(tree.data_of(file).is_none());
         assert!(!tree.is_visible_of(file));
-        assert!(tree.remove_layer_from(file, Provider(4), 4).is_ok());
-        assert_eq!(tree.data_of(file).unwrap(), "modD");
+        assert!(
+            tree.remove_layer_from(file, provider_d, priority_d)
+                .is_some()
+        );
+        assert_eq!(tree.data_of(file).unwrap(), "modC");
     }
 
     // to-do: wildcard tests. dont forget to finish link.rs
