@@ -7,7 +7,7 @@ use slotmap::{SlotMap, new_key_type};
 use uncased::{AsUncased, Uncased};
 
 use crate::{
-    layer::{Layer, LayerStack, Priority, Provider},
+    layer::{Layer, LayerRole, LayerStack, Priority, Provider},
     wildcard,
 };
 
@@ -46,6 +46,10 @@ impl<T> VirtualNode<T> {
 
     pub fn is_file(&self) -> bool {
         self.layers().is_top_file()
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.layers().is_top_deleted()
     }
 
     pub fn name(&self) -> &str {
@@ -133,6 +137,26 @@ impl<T> VirtualTree<T> {
         self[id].layers_mut()
     }
 
+    pub fn provider_of(&self, id: NodeId) -> Option<&Provider> {
+        self[id].layers().top_provider()
+    }
+
+    pub fn provider_at_of(&self, id: NodeId, priority: &Priority) -> Option<&Provider> {
+        self[id].layers().provider_at(priority)
+    }
+
+    pub fn provider_at(&self, priority: &Priority) -> Option<&Provider> {
+        self.provider_at_of(self.root, priority)
+    }
+
+    pub fn role_at_of(&self, id: NodeId, priority: &Priority) -> Option<&LayerRole<T>> {
+        self[id].layers().role_at(priority)
+    }
+
+    pub fn role_at(&self, priority: &Priority) -> Option<&LayerRole<T>> {
+        self.role_at_of(self.root, priority)
+    }
+
     pub fn is_visible_of(&self, id: NodeId) -> bool {
         self[id].layers().top_visible()
     }
@@ -157,12 +181,28 @@ impl<T> VirtualTree<T> {
         self.set_flags_of(self.root, flag, enable);
     }
 
+    pub fn is_dir_at_of(&self, id: NodeId, priority: &Priority) -> bool {
+        self.layers_of(id).is_dir_at(priority)
+    }
+
+    pub fn is_file_at_of(&self, id: NodeId, priority: &Priority) -> bool {
+        self.layers_of(id).is_file_at(priority)
+    }
+
+    pub fn is_deleted_at_of(&self, id: NodeId, priority: &Priority) -> bool {
+        self.layers_of(id).is_deleted_at(priority)
+    }
+
     pub fn is_dir_of(&self, id: NodeId) -> bool {
         self[id].is_dir()
     }
 
     pub fn is_file_of(&self, id: NodeId) -> bool {
         self[id].is_file()
+    }
+
+    pub fn is_deleted_of(&self, id: NodeId) -> bool {
+        self[id].is_deleted()
     }
 
     pub fn get(&self, id: NodeId) -> Option<&VirtualNode<T>> {

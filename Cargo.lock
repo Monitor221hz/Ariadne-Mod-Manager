@@ -92,6 +92,7 @@ dependencies = [
  "pathdiff",
  "slotmap",
  "smallvec",
+ "tempfile",
  "uncased",
 ]
 

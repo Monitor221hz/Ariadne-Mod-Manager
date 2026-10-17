@@ -63,6 +63,10 @@ impl<T> Layer<T> {
     pub fn is_dir(&self) -> bool {
         matches!(self.role, LayerRole::Dir(_))
     }
+
+    pub fn is_deleted(&self) -> bool {
+        matches!(self.role, LayerRole::Delete)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,12 +107,45 @@ impl<T> LayerStack<T> {
         Some(self.top()?.priority.clone())
     }
 
+    pub fn at(&self, priority: &Priority) -> Option<&Layer<T>> {
+        Some(
+            &self.layers[self
+                .layers
+                .binary_search_by(|l| l.priority.cmp(priority))
+                .ok()?],
+        )
+    }
+
+    pub fn role_at(&self, priority: &Priority) -> Option<&LayerRole<T>> {
+        Some(&self.at(priority)?.role)
+    }
+
+    pub fn provider_at(&self, priority: &Priority) -> Option<&Provider> {
+        Some(&self.at(priority)?.provider)
+    }
+
     pub fn is_top_dir(&self) -> bool {
         self.top().map_or(true, |l| l.is_dir())
     }
 
     pub fn is_top_file(&self) -> bool {
         self.top().map_or(false, |l| l.is_file())
+    }
+
+    pub fn is_top_deleted(&self) -> bool {
+        self.top().map_or(false, |l| l.is_deleted())
+    }
+
+    pub fn is_dir_at(&self, priority: &Priority) -> bool {
+        self.at(priority).map_or(true, |l| l.is_dir())
+    }
+
+    pub fn is_file_at(&self, priority: &Priority) -> bool {
+        self.at(priority).map_or(false, |l| l.is_file())
+    }
+
+    pub fn is_deleted_at(&self, priority: &Priority) -> bool {
+        self.at(priority).map_or(false, |l| l.is_deleted())
     }
 
     pub fn top_data(&self) -> Option<&T> {
