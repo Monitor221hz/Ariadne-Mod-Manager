@@ -1020,5 +1020,146 @@ pub mod tests {
         assert_eq!(tree.data_of(file).unwrap(), "modC");
     }
 
-    // to-do: wildcard tests. dont forget to finish link.rs
+    fn wildcard_paths(tree: &VirtualTree<String>, pattern: &str) -> Vec<String> {
+        tree.wildcard(pattern).map(|id| tree.path_of(id)).collect()
+    }
+
+    #[test]
+    fn wildcard_matches_root_children() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(wildcard_paths(&tree, "*.exe"), vec!["SkyrimSE.exe"]);
+    }
+
+    #[test]
+    fn wildcard_star_matches_direct_children() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/*"),
+            vec!["data\\meshes\\clutter.nif", "data\\meshes\\weapons"]
+        );
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/*.nif"),
+            vec!["data\\meshes\\clutter.nif"]
+        );
+    }
+
+    #[test]
+    fn wildcard_matches_regardless_of_visibility() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/weapons/*"),
+            vec![
+                "data\\meshes\\weapons\\axe.nif",
+                "data\\meshes\\weapons\\custom",
+                "data\\meshes\\weapons\\sword.nif",
+                "data\\meshes\\weapons\\wooden"
+            ]
+        );
+    }
+
+    #[test]
+    fn wildcard_extension_filters_files() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/weapons/*.nif"),
+            vec![
+                "data\\meshes\\weapons\\axe.nif",
+                "data\\meshes\\weapons\\sword.nif"
+            ]
+        );
+    }
+
+    #[test]
+    fn wildcard_question_mark_matches_single_char() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/?lutter.nif"),
+            vec!["data\\meshes\\clutter.nif"]
+        );
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/weapons/swo?d.nif"),
+            vec!["data\\meshes\\weapons\\sword.nif"]
+        );
+    }
+
+    #[test]
+    fn wildcard_prefix_star() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/weapons/sword*"),
+            vec!["data\\meshes\\weapons\\sword.nif"]
+        );
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/weapons/a*.nif"),
+            vec!["data\\meshes\\weapons\\axe.nif"]
+        );
+    }
+
+    #[test]
+    fn wildcard_dir_star_descends_single_level() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/*/clutter.nif"),
+            vec!["data\\meshes\\clutter.nif"]
+        );
+        assert_eq!(
+            wildcard_paths(&tree, "*/meshes/weapons/sword.nif"),
+            vec!["data\\meshes\\weapons\\sword.nif"]
+        );
+        assert!(tree.wildcard("*/weapons/sword.nif").next().is_none());
+    }
+
+    #[test]
+    fn wildcard_dir_star_skips_deleted_dirs() {
+        let providers = new_providers();
+        let mut tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/*/sword.nif"),
+            vec!["data\\meshes\\weapons\\sword.nif"]
+        );
+        let (provider_e, priority_e) = &providers[5];
+        tree.push_delete_layer("data/meshes/weapons", provider_e, priority_e.clone());
+        assert!(tree.wildcard("data/meshes/*/sword.nif").next().is_none());
+    }
+
+    #[test]
+    fn wildcard_missing_literal_prefix_yields_empty() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(tree.wildcard("missing/*.nif").count(), 0);
+        assert_eq!(tree.wildcard("data/missing/*.nif").count(), 0);
+    }
+
+    #[test]
+    fn wildcard_case_insensitive_separator_agnostic() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "DATA\\MESHES/weapons\\*.NIF"),
+            vec![
+                "data\\meshes\\weapons\\axe.nif",
+                "data\\meshes\\weapons\\sword.nif"
+            ]
+        );
+    }
+
+    #[test]
+    fn wildcard_without_metacharacters_resolves_exact_path() {
+        let providers = new_providers();
+        let tree = new_tree(&providers);
+        assert_eq!(
+            wildcard_paths(&tree, "data/meshes/clutter.nif"),
+            vec!["data\\meshes\\clutter.nif"]
+        );
+        assert!(tree.wildcard("data/meshes/missing.nif").next().is_none());
+    }
+
+    // to-do: finish link.rs
 }
