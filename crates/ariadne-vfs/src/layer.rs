@@ -80,9 +80,15 @@ impl<T> LayerStack<T> {
             layers: SmallVec::new(),
         }
     }
+
     pub fn len(&self) -> usize {
         self.layers.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
     pub fn top(&self) -> Option<&Layer<T>> {
         self.layers.last()
     }
@@ -160,10 +166,7 @@ impl<T> LayerStack<T> {
     pub fn top_visible(&self) -> bool {
         !matches!(self.top_role(), Some(LayerRole::Delete))
     }
-    // backend refactor?
-    // providers: SlotMap<ProviderId, Provider>,
-    // load_order: Vec<ProviderId>,                     // user-visible order?
-    // rank_of:    SecondaryMap<ProviderId, u32>,       // fn rank of
+
     fn upsert_layer(
         &mut self,
         provider: &Provider,
@@ -214,6 +217,26 @@ impl<T> LayerStack<T> {
                 Some(self.layers.remove(i))
             }
             Err(_) => None,
+        }
+    }
+
+    pub fn reprioritize(
+        &mut self,
+        provider: &Provider,
+        old_priority: &Priority,
+        new_priority: Priority,
+    ) {
+        match self
+            .layers
+            .binary_search_by(|l| l.priority.cmp(old_priority))
+        {
+            Ok(i) => {
+                assert_eq!(&self.layers[i].provider, provider);
+                self.layers[i].priority = new_priority;
+                self.layers
+                    .sort_unstable_by(|a, b| a.priority.cmp(&b.priority));
+            }
+            Err(_) => {}
         }
     }
 

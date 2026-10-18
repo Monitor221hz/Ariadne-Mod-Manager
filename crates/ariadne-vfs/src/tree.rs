@@ -1,4 +1,5 @@
 pub mod link;
+pub mod relink;
 use std::mem;
 
 use bitflags::bitflags;
@@ -40,6 +41,15 @@ pub struct VirtualNode<T> {
 }
 
 impl<T> VirtualNode<T> {
+    pub fn new_empty(name: Box<str>, flags: NodeFlags, parent: Option<NodeId>) -> Self {
+        VirtualNode {
+            name,
+            flags,
+            layers: LayerStack::new(),
+            parent,
+            children: IndexMap::new(),
+        }
+    }
     pub fn is_dir(&self) -> bool {
         self.layers().is_top_dir()
     }
@@ -149,6 +159,14 @@ impl<T> VirtualTree<T> {
         self.provider_at_of(self.root, priority)
     }
 
+    pub fn role_of(&self, id: NodeId) -> Option<&LayerRole<T>> {
+        self[id].layers().top_role()
+    }
+
+    pub fn role(&self) -> Option<&LayerRole<T>> {
+        self.layers().top_role()
+    }
+
     pub fn role_at_of(&self, id: NodeId, priority: &Priority) -> Option<&LayerRole<T>> {
         self[id].layers().role_at(priority)
     }
@@ -193,6 +211,14 @@ impl<T> VirtualTree<T> {
         self.layers_of(id).is_deleted_at(priority)
     }
 
+    pub fn is_empty_of(&self, id: NodeId) -> bool {
+        self[id].layers().is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self[self.root].layers().is_empty()
+    }
+
     pub fn is_dir_of(&self, id: NodeId) -> bool {
         self[id].is_dir()
     }
@@ -233,6 +259,14 @@ impl<T> VirtualTree<T> {
                 }
             }
         }
+    }
+
+    pub fn has_children_of(&self, id: NodeId) -> bool {
+        !self[id].children.is_empty()
+    }
+
+    pub fn has_children(&self) -> bool {
+        !self[self.root].children.is_empty()
     }
 
     pub fn children_of<'a>(&'a self, id: NodeId) -> impl Iterator<Item = NodeId> + 'a {
@@ -427,6 +461,27 @@ impl<T> VirtualTree<T> {
         }
     }
 
+    pub fn reprioritize_layer_from(
+        &mut self,
+        id: NodeId,
+        old_priority: &Priority,
+        new_priority: Priority,
+        provider: &Provider,
+    ) {
+        self[id]
+            .layers_mut()
+            .reprioritize(provider, old_priority, new_priority);
+    }
+
+    pub fn reprioritize_layer(
+        &mut self,
+        old_priority: &Priority,
+        new_priority: Priority,
+        provider: &Provider,
+    ) {
+        self.reprioritize_layer_from(self.root, old_priority, new_priority, provider);
+    }
+
     fn upsert_layer_from(
         &mut self,
         id: NodeId,
@@ -443,6 +498,7 @@ impl<T> VirtualTree<T> {
             name = component;
         }
         if name.is_empty() {
+            f(self.layers_of_mut(current));
             return current;
         }
         if let Some(&next) = self[current].children.get(name.as_uncased()) {
@@ -459,6 +515,37 @@ impl<T> VirtualTree<T> {
             f(child.layers_mut());
             self.push_from(current, child)
         }
+    }
+
+    pub fn push_layer_from(
+        &mut self,
+        id: NodeId,
+        path: &str,
+        flags: NodeFlags,
+        provider: &Provider,
+        priority: Priority,
+        role: LayerRole<T>,
+    ) -> NodeId {
+        match role {
+            LayerRole::Delete => self.push_delete_layer_from(id, path, provider, priority),
+            LayerRole::Dir(data) => {
+                self.push_dir_layer_from(id, path, data, flags, provider, priority)
+            }
+            LayerRole::File(data) => {
+                self.push_file_layer_from(id, path, data, flags, provider, priority)
+            }
+        }
+    }
+
+    pub fn push_layer(
+        &mut self,
+        path: &str,
+        flags: NodeFlags,
+        provider: &Provider,
+        priority: Priority,
+        role: LayerRole<T>,
+    ) -> NodeId {
+        self.push_layer_from(self.root, path, flags, provider, priority, role)
     }
 
     pub fn push_dir_layer_from(
