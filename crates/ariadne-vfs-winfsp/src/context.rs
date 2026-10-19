@@ -7,12 +7,15 @@ use std::{
         raw::HANDLE,
     },
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
+use parking_lot::RwLock;
+
 use ariadne_vfs::{
+    layer::Provider,
     tree::{
         NodeFlags, NodeId, VirtualTree,
         link::{LinkFlags, link_dir},
@@ -223,8 +226,8 @@ impl OverlayFileSystem {
             .flush_and_purge_on_cleanup(true)
             .volume_serial_number(0);
 
-        if let Ok(tree) = self.tree.read()
-            && let Some(root) = writeback::find_create_target_root(&tree)
+        let tree = self.tree.read();
+        if let Some(root) = writeback::find_create_target_root(&tree)
             && let Some(entry) = tree.data_of(root)
             && let Ok(metadata) = fs::metadata(&entry.path)
         {
@@ -235,11 +238,21 @@ impl OverlayFileSystem {
     }
 
     fn materialize_placeholder(&self, vpath: &str) -> Result<Utf8PathBuf> {
-        let mut tree = self
-            .tree
-            .write()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-        Ok(writeback::materialize_dir(&mut tree, vpath)?)
+        let mut tree = self.tree.write();
+        let Some(provider) = writeback::resolve_create_target(&tree, vpath).map(|t| t.provider)
+        else {
+            return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
+        };
+        let physical = writeback::materialize_dir(&mut tree, vpath)?;
+        drop(tree);
+        self.notify_writeback(&provider, vpath);
+        Ok(physical)
+    }
+
+    fn notify_writeback(&self, provider: &Provider, path: &str) {
+        if let Some(events) = &self.settings.writeback_events {
+            events.send(provider, path);
+        }
     }
 
     fn copy_up(&self, path: &str, access: u32, slot: &TransferSlot) -> Result<()> {
@@ -248,10 +261,7 @@ impl OverlayFileSystem {
         }
 
         let Some(plan) = ({
-            let tree = self
-                .tree
-                .read()
-                .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+            let tree = self.tree.read();
             writeback::plan_copy_up(&tree, path)?
         }) else {
             return Ok(());
@@ -259,37 +269,41 @@ impl OverlayFileSystem {
 
         let Some(target) = plan.target else {
             // rebind the handle if it still points at the pre-copy-up file
-            if slot.current_path()? != plan.source {
-                slot.swap(open_backing(&plan.source, access)?, plan.source)?;
+            if slot.current_path() != plan.source {
+                slot.swap(open_backing(&plan.source, access)?, plan.source);
             }
             return Ok(());
         };
 
-        match self.copies.begin(path)? {
+        match self.copies.begin(path) {
             CopyUpRole::Waiter(state) => {
-                let outcome = CopyUpCoordinator::wait(&state)?;
+                let outcome = CopyUpCoordinator::wait(&state);
                 if outcome.faulted {
                     return self.copy_up(path, access, slot);
                 }
                 let replacement = outcome
                     .replacement
                     .expect("successful copy has a replacement path");
-                slot.swap(open_backing(&replacement, access)?, replacement)?;
+                slot.swap(open_backing(&replacement, access)?, replacement);
                 Ok(())
             }
             CopyUpRole::Copier => {
+                let guard = scopeguard::guard(
+                    CopyUpOutcome {
+                        replacement: None,
+                        faulted: true,
+                    },
+                    |outcome| self.copies.complete(path, outcome),
+                );
                 let result = (|| -> Result<Utf8PathBuf> {
                     writeback::execute_copy_up(&plan.source, &target.physical)?;
 
                     slot.swap(
                         open_backing(&target.physical, access)?,
                         target.physical.clone(),
-                    )?;
+                    );
 
-                    let mut tree = self
-                        .tree
-                        .write()
-                        .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                    let mut tree = self.tree.write();
                     tree.push_file_layer(
                         path,
                         Arc::new(DiskEntry {
@@ -309,17 +323,18 @@ impl OverlayFileSystem {
                         faulted: result.is_err(),
                     },
                 );
+                scopeguard::ScopeGuard::into_inner(guard);
 
+                if result.is_ok() {
+                    self.notify_writeback(&target.provider, path);
+                }
                 result.map(|_| ())
             }
         }
     }
 
     fn open_path(&self, path: &str, granted_access: u32) -> Result<(OpenHandle, FileInfo)> {
-        let tree = self
-            .tree
-            .read()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let tree = self.tree.read();
 
         let Some(node) = tree.find_resolvable(path) else {
             return Err(FspError::IO(ErrorKind::NotFound));
@@ -390,10 +405,7 @@ impl OverlayFileSystem {
         file_attributes: u32,
         security_descriptor: Option<&[std::ffi::c_void]>,
     ) -> Result<(OpenHandle, FileInfo)> {
-        let mut tree = self
-            .tree
-            .write()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let mut tree = self.tree.write();
 
         if tree.find_resolvable(path).is_some() {
             return Err(FspError::IO(ErrorKind::AlreadyExists));
@@ -417,7 +429,7 @@ impl OverlayFileSystem {
             Ok(())
         };
 
-        if create_options & FILE_DIRECTORY_FILE.0 != 0 {
+        let result = if create_options & FILE_DIRECTORY_FILE.0 != 0 {
             if physical.exists() {
                 return Err(FspError::IO(ErrorKind::AlreadyExists));
             }
@@ -442,7 +454,7 @@ impl OverlayFileSystem {
             );
 
             let metadata = fs::metadata(&physical).map_err(|io| FspError::IO(io.kind()))?;
-            Ok((
+            (
                 OpenHandle::Directory {
                     vpath: RwLock::new(path.to_owned()),
                     node,
@@ -451,7 +463,7 @@ impl OverlayFileSystem {
                     pending_delete: AtomicBool::new(false),
                 },
                 file_info_from_metadata(&metadata),
-            ))
+            )
         } else {
             if let Some(parent) = physical.parent() {
                 fs::create_dir_all(parent).map_err(|io| FspError::IO(io.kind()))?;
@@ -492,7 +504,7 @@ impl OverlayFileSystem {
             );
 
             let metadata = file.metadata().map_err(|io| FspError::IO(io.kind()))?;
-            Ok((
+            (
                 OpenHandle::File {
                     path: RwLock::new(path.to_owned()),
                     access: granted_access | FILE_WRITE_ATTRIBUTES.0,
@@ -500,8 +512,11 @@ impl OverlayFileSystem {
                     pending_delete: AtomicBool::new(false),
                 },
                 file_info_from_metadata(&metadata),
-            ))
-        }
+            )
+        };
+        drop(tree);
+        self.notify_writeback(provider, path);
+        Ok(result)
     }
 }
 
@@ -599,10 +614,7 @@ impl FileSystemContext for OverlayFileSystem {
         }
 
         let path = file_name.to_string_lossy();
-        let tree = self
-            .tree
-            .read()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let tree = self.tree.read();
 
         let Some(node) = tree.find_resolvable(&path) else {
             return Err(FspError::IO(ErrorKind::NotFound));
@@ -695,11 +707,11 @@ impl FileSystemContext for OverlayFileSystem {
                 file: slot,
                 ..
             } => {
-                let path = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let path = path.read();
                 self.copy_up(&path, *access, slot)?;
                 drop(path);
 
-                let file = slot.begin_transfer()?;
+                let file = slot.begin_transfer();
                 let metadata = file.metadata().map_err(|io| FspError::IO(io.kind()))?;
 
                 let attributes = if replace_file_attributes {
@@ -720,7 +732,7 @@ impl FileSystemContext for OverlayFileSystem {
                 Ok(())
             }
             OpenHandle::Directory { path, .. } => {
-                let guard = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let guard = path.read();
                 if let Some(path) = guard.as_ref()
                     && file_attributes != 0
                 {
@@ -755,11 +767,11 @@ impl FileSystemContext for OverlayFileSystem {
             return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY.0));
         };
 
-        let path = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let path = path.read();
         self.copy_up(&path, *access, slot)?;
         drop(path);
 
-        let file = slot.begin_transfer()?;
+        let file = slot.begin_transfer();
         let len = file.metadata().map_err(|io| FspError::IO(io.kind()))?.len();
 
         if !set_allocation_size || len > new_size {
@@ -795,7 +807,7 @@ impl FileSystemContext for OverlayFileSystem {
 
         match context {
             OpenHandle::File { file: slot, .. } => {
-                let file = slot.begin_transfer()?;
+                let file = slot.begin_transfer();
                 set_basic_info_on_handle(
                     file.as_raw_handle(),
                     attributes,
@@ -809,13 +821,9 @@ impl FileSystemContext for OverlayFileSystem {
                 Ok(())
             }
             OpenHandle::Directory { vpath, path, .. } => {
-                let mut guard = path
-                    .write()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let mut guard = path.write();
                 if guard.is_none() {
-                    let vpath = vpath
-                        .read()
-                        .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                    let vpath = vpath.read();
                     *guard = Some(self.materialize_placeholder(&vpath)?);
                 }
                 let physical = guard.as_ref().expect("placeholder was materialized");
@@ -841,7 +849,7 @@ impl FileSystemContext for OverlayFileSystem {
             return Ok(());
         };
         if let OpenHandle::File { file: slot, .. } = context {
-            slot.begin_transfer()?
+            slot.begin_transfer()
                 .sync_data()
                 .map_err(|io| FspError::IO(io.kind()))?;
         }
@@ -862,10 +870,7 @@ impl FileSystemContext for OverlayFileSystem {
         }
 
         let path = file_name.to_string_lossy();
-        let tree = self
-            .tree
-            .read()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let tree = self.tree.read();
 
         let Some(node) = tree.find_resolvable(&path) else {
             return Err(FspError::NTSTATUS(STATUS_CANNOT_DELETE.0));
@@ -887,12 +892,9 @@ impl FileSystemContext for OverlayFileSystem {
         };
         context.pending_delete().store(false, Ordering::Relaxed);
 
-        let _ = (|| -> Result<()> {
-            let path = file_name.to_string_lossy();
-            let mut tree = self
-                .tree
-                .write()
-                .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let path = file_name.to_string_lossy();
+        let result = (|| -> Result<Provider> {
+            let mut tree = self.tree.write();
 
             let Some(target) = writeback::resolve_create_target(&tree, &path) else {
                 return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
@@ -905,9 +907,13 @@ impl FileSystemContext for OverlayFileSystem {
             }
             fs::File::create(&whiteout).map_err(|io| FspError::IO(io.kind()))?;
 
-            tree.push_delete_layer(&path, &target.provider, target.priority);
-            Ok(())
+            tree.push_delete_layer(&path, &target.provider, target.priority.clone());
+            Ok(target.provider)
         })();
+
+        if let Ok(provider) = result {
+            self.notify_writeback(&provider, &path);
+        }
     }
 
     fn rename(
@@ -928,14 +934,11 @@ impl FileSystemContext for OverlayFileSystem {
                 ..
             } => {
                 {
-                    let guard = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                    let guard = path.read();
                     self.copy_up(&guard, *access, slot)?;
                 }
 
-                let mut tree = self
-                    .tree
-                    .write()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let mut tree = self.tree.write();
 
                 let Some(src_node) = tree.find_resolvable(&old_path) else {
                     return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND.0));
@@ -980,17 +983,13 @@ impl FileSystemContext for OverlayFileSystem {
                 tree.push_delete_layer(&old_path, &target.provider, target.priority);
                 drop(tree);
 
-                *path
-                    .write()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))? = new_path;
+                *path.write() = new_path;
+                self.notify_writeback(&target.provider, &old_path);
                 Ok(())
             }
             OpenHandle::Directory { vpath, path, .. } => {
                 let (src_physical, dest_physical, provider, priority) = {
-                    let tree = self
-                        .tree
-                        .read()
-                        .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                    let tree = self.tree.read();
 
                     let Some(src_node) = tree.find_resolvable(&old_path) else {
                         return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND.0));
@@ -1050,10 +1049,7 @@ impl FileSystemContext for OverlayFileSystem {
                     .map_err(|e| FspError::HRESULT(e.code().0))?;
                 }
 
-                let mut tree = self
-                    .tree
-                    .write()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let mut tree = self.tree.write();
                 link_dir(
                     &mut tree,
                     &dest_physical,
@@ -1066,12 +1062,9 @@ impl FileSystemContext for OverlayFileSystem {
                 tree.push_delete_layer(&old_path, &provider, priority);
                 drop(tree);
 
-                *vpath
-                    .write()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))? = new_path;
-                *path
-                    .write()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))? = Some(dest_physical);
+                *vpath.write() = new_path;
+                *path.write() = Some(dest_physical);
+                self.notify_writeback(&provider, &old_path);
                 Ok(())
             }
         }
@@ -1094,11 +1087,8 @@ impl FileSystemContext for OverlayFileSystem {
         let needed = match context {
             OpenHandle::File { path, .. } => {
                 // the I/O handle may lack READ_CONTROL so query by path
-                let path = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-                let tree = self
-                    .tree
-                    .read()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let path = path.read();
+                let tree = self.tree.read();
                 let Some(node) = tree.find_resolvable(&path) else {
                     return Err(FspError::IO(ErrorKind::NotFound));
                 };
@@ -1109,13 +1099,9 @@ impl FileSystemContext for OverlayFileSystem {
                 lfs_get_security(file.as_raw_handle(), mask, ptr, len)?
             }
             OpenHandle::Directory { vpath, path, .. } => {
-                let mut guard = path
-                    .write()
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let mut guard = path.write();
                 if guard.is_none() {
-                    let vpath = vpath
-                        .read()
-                        .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                    let vpath = vpath.read();
                     *guard = Some(self.materialize_placeholder(&vpath)?);
                 }
                 let physical = guard.as_ref().expect("placeholder was materialized");
@@ -1135,7 +1121,7 @@ impl FileSystemContext for OverlayFileSystem {
     fn read(&self, context: &Self::FileContext, buffer: &mut [u8], offset: u64) -> Result<u32> {
         match context {
             OpenHandle::File { file, .. } => {
-                let file = file.begin_transfer()?;
+                let file = file.begin_transfer();
 
                 // past-EOF yields 0 bytes, WinFSP treats as end-of-file
                 let bytes_read = file
@@ -1166,11 +1152,11 @@ impl FileSystemContext for OverlayFileSystem {
             return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY.0));
         };
 
-        let path = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let path = path.read();
         self.copy_up(&path, *access, slot)?;
         drop(path);
 
-        let file = slot.begin_transfer()?;
+        let file = slot.begin_transfer();
         let len = file.metadata().map_err(|io| FspError::IO(io.kind()))?.len();
 
         if constrained_io {
@@ -1208,10 +1194,7 @@ impl FileSystemContext for OverlayFileSystem {
         };
 
         if let Ok(dirlock) = dir_buffer.acquire(marker.is_none(), None) {
-            let tree = self
-                .tree
-                .read()
-                .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+            let tree = self.tree.read();
 
             let pattern = pattern.map(|p| {
                 let p = p.to_string_lossy();
@@ -1242,13 +1225,13 @@ impl FileSystemContext for OverlayFileSystem {
         match context {
             OpenHandle::File { file, .. } => {
                 let metadata = file
-                    .begin_transfer()?
+                    .begin_transfer()
                     .metadata()
                     .map_err(|io| FspError::IO(io.kind()))?;
                 *file_info = file_info_from_metadata(&metadata);
             }
             OpenHandle::Directory { path, .. } => {
-                let guard = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let guard = path.read();
                 *file_info = match guard.as_ref() {
                     Some(path) => {
                         let metadata = fs::metadata(path).map_err(|io| FspError::IO(io.kind()))?;
@@ -1357,6 +1340,7 @@ mod tests {
             mount_point: "X:\\".into(),
             output: None,
             in_place_path: None,
+            writeback_events: None,
         };
         let fs = OverlayFileSystem::new(tree.clone(), settings);
         Fixture {
@@ -1387,7 +1371,7 @@ mod tests {
     }
 
     fn dir_names(fx: &Fixture, path: &str, pattern: Option<&str>) -> Vec<String> {
-        let tree = fx.tree.read().unwrap();
+        let tree = fx.tree.read();
         let node = tree.find_resolvable(path).unwrap();
         let mut names = Vec::new();
         for_each_dir_entry(&tree, node, pattern, &mut |name, _| {
@@ -1472,13 +1456,7 @@ mod tests {
             FILE_ATTRIBUTE_ARCHIVE.0
         );
         assert!(fx.overwrite_dir.join("saves/slot1.sav").exists());
-        assert!(
-            fx.tree
-                .read()
-                .unwrap()
-                .find_resolvable("saves/slot1.sav")
-                .is_some()
-        );
+        assert!(fx.tree.read().find_resolvable("saves/slot1.sav").is_some());
     }
 
     #[test]
@@ -1488,7 +1466,7 @@ mod tests {
             .create_path("newdir/deep/file.txt", 0, FILE_GENERIC_WRITE.0, 0, None)
             .unwrap();
         assert!(fx.overwrite_dir.join("newdir/deep/file.txt").exists());
-        let tree = fx.tree.read().unwrap();
+        let tree = fx.tree.read();
         let dir = tree.find("newdir").unwrap();
         assert!(tree.is_dir_of(dir));
         assert!(tree.data_of(dir).is_none());
@@ -1527,14 +1505,8 @@ mod tests {
         fx.fs.cleanup(&h, Some(&u16c("readme.txt")), 0x01);
 
         assert!(fx.overwrite_dir.join("readme.txt.snip").exists());
-        assert!(
-            fx.tree
-                .read()
-                .unwrap()
-                .find_resolvable("readme.txt")
-                .is_none()
-        );
-        assert!(fx.tree.read().unwrap().find("readme.txt").is_some());
+        assert!(fx.tree.read().find_resolvable("readme.txt").is_none());
+        assert!(fx.tree.read().find("readme.txt").is_some());
 
         assert!(fx._tmp.path().join("base/readme.txt").exists());
     }
@@ -1568,20 +1540,8 @@ mod tests {
             fs::read(fx.overwrite_dir.join("meshes/blade.nif")).unwrap(),
             b"modA-mesh"
         );
-        assert!(
-            fx.tree
-                .read()
-                .unwrap()
-                .find_resolvable("meshes/sword.nif")
-                .is_none()
-        );
-        assert!(
-            fx.tree
-                .read()
-                .unwrap()
-                .find_resolvable("meshes/blade.nif")
-                .is_some()
-        );
+        assert!(fx.tree.read().find_resolvable("meshes/sword.nif").is_none());
+        assert!(fx.tree.read().find_resolvable("meshes/blade.nif").is_some());
 
         let mut buf = [0u8; 9];
         let n = fx.fs.read(&h, &mut buf, 0).unwrap();
@@ -1636,13 +1596,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert!(
-            fx.tree
-                .read()
-                .unwrap()
-                .find_resolvable("readme.txt")
-                .is_some()
-        );
+        assert!(fx.tree.read().find_resolvable("readme.txt").is_some());
         assert!(!fx.overwrite_dir.join("readme.txt.snip").exists());
         drop(h);
     }
@@ -1753,7 +1707,7 @@ mod tests {
             .set_basic_info(&h, FILE_ATTRIBUTE_NORMAL.0, 0, 0, 0, 0, &mut info)
             .unwrap();
         assert!(fx.overwrite_dir.join("virtual").is_dir());
-        let tree = fx.tree.read().unwrap();
+        let tree = fx.tree.read();
         let node = tree.find("virtual").unwrap();
         assert_eq!(
             tree.data_of(node).unwrap().path,
@@ -1824,6 +1778,75 @@ mod tests {
             fs::read(fx.mod_b_dir.join("textures/armor.dds")).unwrap(),
             b"modB-armor"
         );
+    }
+
+    #[test]
+    fn writeback_listener_fires_on_create_copyup_delete_and_rename() {
+        let mut fx = fixture();
+        let (events, rx) = ariadne_vfs::vfs::writeback_channel();
+        fx.fs.settings.writeback_events = Some(events);
+
+        fx.fs
+            .create_path(
+                "new.txt",
+                0,
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                0,
+                None,
+            )
+            .unwrap();
+
+        let h = open(
+            &fx,
+            "meshes/sword.nif",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        let mut info = FileInfo::default();
+        fx.fs.write(&h, b"Z", 0, false, false, &mut info).unwrap();
+
+        fx.fs
+            .set_delete(&h, &u16c("meshes/sword.nif"), true)
+            .unwrap();
+        fx.fs.cleanup(&h, Some(&u16c("meshes/sword.nif")), 0x01);
+
+        let h2 = open(
+            &fx,
+            "readme.txt",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        fx.fs
+            .rename(&h2, &u16c("readme.txt"), &u16c("renamed.txt"), false)
+            .unwrap();
+
+        let events: Vec<_> = rx.try_iter().collect();
+        let paths: Vec<&str> = events.iter().map(|e| e.path.as_str()).collect();
+
+        assert_eq!(
+            paths,
+            [
+                "new.txt",
+                "meshes/sword.nif",
+                "meshes/sword.nif",
+                "readme.txt",
+                "readme.txt"
+            ]
+        );
+        assert!(events.iter().all(|e| e.provider.0.as_ref() == "overwrite"));
+    }
+
+    #[test]
+    fn copy_up_fault_surfaces_error_instead_of_hanging() {
+        let fx = fixture();
+        let h = open(
+            &fx,
+            "textures/armor.dds",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+
+        fs::remove_file(fx.mod_b_dir.join("textures/armor.dds")).unwrap();
+
+        let mut info = FileInfo::default();
+        assert!(fx.fs.write(&h, b"Z", 0, false, false, &mut info).is_err());
     }
 
     #[test]

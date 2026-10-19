@@ -34,6 +34,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "arc-swap"
+version = "1.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "380962b3d93b99642e50b9febf72c071e97e8b32d86eae9cf4ef582bb960ae6e"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ariadne-bethesda"
 version = "0.1.0"
 
@@ -85,10 +94,13 @@ dependencies = [
 name = "ariadne-vfs"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "bitflags",
  "camino",
+ "crossbeam-channel",
  "fractional_index",
  "indexmap",
+ "parking_lot",
  "pathdiff",
  "slotmap",
  "smallvec",
@@ -106,6 +118,8 @@ version = "0.1.0"
 dependencies = [
  "ariadne-vfs",
  "camino",
+ "parking_lot",
+ "scopeguard",
  "tempfile",
  "uncased",
  "widestring",
@@ -452,6 +466,15 @@ name = "crc-catalog"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
 
 [[package]]
 name = "crossbeam-utils"
