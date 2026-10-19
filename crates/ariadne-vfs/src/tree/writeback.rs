@@ -2,13 +2,11 @@
 //! execution, placeholder materialization, and whiteout handling for session
 //! writes.
 
-use std::{
-    collections::HashMap,
-    fs, io,
-    sync::{Arc, Condvar, Mutex, RwLock},
-};
+use std::{collections::HashMap, fs, io, sync::Arc};
 
+use arc_swap::{ArcSwap, Guard};
 use camino::{Utf8Path, Utf8PathBuf};
+use parking_lot::{Condvar, Mutex};
 use uncased::{AsUncased, Uncased};
 
 use crate::{
@@ -19,10 +17,6 @@ use crate::{
 
 fn no_create_target() -> io::Error {
     io::Error::from(io::ErrorKind::PermissionDenied)
-}
-
-fn poisoned() -> io::Error {
-    io::Error::from(io::ErrorKind::Deadlock)
 }
 
 pub struct CreateTarget {
@@ -197,9 +191,16 @@ pub fn execute_copy_up(source: &Utf8Path, target: &Utf8Path) -> io::Result<()> {
     remove_whiteout(target)
 }
 
-struct SlotInner {
-    file: Arc<fs::File>,
-    path: Utf8PathBuf,
+pub struct SlotInner {
+    pub file: Arc<fs::File>,
+    pub path: Utf8PathBuf,
+}
+
+impl std::ops::Deref for SlotInner {
+    type Target = fs::File;
+    fn deref(&self) -> &fs::File {
+        &self.file
+    }
 }
 
 /// A swappable handle to a backing file.
@@ -208,28 +209,30 @@ struct SlotInner {
 /// ([`TransferSlot::begin_transfer`]); [`TransferSlot::swap`] replaces the
 /// handle for new transfers, while the retired handle stays alive until the
 /// last in-flight snapshot on it is dropped.
-pub struct TransferSlot(RwLock<SlotInner>);
+pub struct TransferSlot(ArcSwap<SlotInner>);
 
 impl TransferSlot {
     pub fn new(file: fs::File, path: Utf8PathBuf) -> Self {
-        Self(RwLock::new(SlotInner {
+        Self(ArcSwap::from_pointee(SlotInner {
             file: Arc::new(file),
             path,
         }))
     }
 
-    pub fn begin_transfer(&self) -> io::Result<Arc<fs::File>> {
-        Ok(self.0.read().map_err(|_| poisoned())?.file.clone())
+    pub fn begin_transfer(&self) -> Guard<Arc<SlotInner>> {
+        self.0.load()
     }
 
-    pub fn current_path(&self) -> io::Result<Utf8PathBuf> {
-        Ok(self.0.read().map_err(|_| poisoned())?.path.clone())
+    pub fn current_path(&self) -> Utf8PathBuf {
+        self.0.load().path.clone()
     }
 
-    pub fn swap(&self, file: fs::File, path: Utf8PathBuf) -> io::Result<Arc<fs::File>> {
-        let mut guard = self.0.write().map_err(|_| poisoned())?;
-        guard.path = path;
-        Ok(std::mem::replace(&mut guard.file, Arc::new(file)))
+    pub fn swap(&self, file: fs::File, path: Utf8PathBuf) -> Arc<fs::File> {
+        let old = self.0.swap(Arc::new(SlotInner {
+            file: Arc::new(file),
+            path,
+        }));
+        old.file.clone()
     }
 }
 
@@ -256,34 +259,32 @@ impl CopyUpCoordinator {
         Self::default()
     }
 
-    pub fn begin(&self, path: &str) -> io::Result<CopyUpRole> {
-        let mut states = self.states.lock().map_err(|_| poisoned())?;
+    pub fn begin(&self, path: &str) -> CopyUpRole {
+        let mut states = self.states.lock();
         if let Some(state) = states.get(path.as_uncased()) {
-            return Ok(CopyUpRole::Waiter(state.clone()));
+            return CopyUpRole::Waiter(state.clone());
         }
         states.insert(
             Uncased::from_owned(path.to_owned()),
             Arc::new((Mutex::new(None), Condvar::new())),
         );
-        Ok(CopyUpRole::Copier)
+        CopyUpRole::Copier
     }
 
-    pub fn wait(state: &CopyState) -> io::Result<CopyUpOutcome> {
+    pub fn wait(state: &CopyState) -> CopyUpOutcome {
         let (lock, cvar) = &**state;
-        let mut guard = lock.lock().map_err(|_| poisoned())?;
+        let mut guard = lock.lock();
         while guard.is_none() {
-            guard = cvar.wait(guard).map_err(|_| poisoned())?;
+            cvar.wait(&mut guard);
         }
-        Ok(guard.clone().expect("completed copy has an outcome"))
+        guard.clone().expect("completed copy has an outcome")
     }
 
     pub fn complete(&self, path: &str, outcome: CopyUpOutcome) {
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut states = self.states.lock();
         if let Some(state) = states.remove(path.as_uncased()) {
             let (lock, cvar) = &*state;
-            if let Ok(mut slot) = lock.lock() {
-                *slot = Some(outcome);
-            }
+            *lock.lock() = Some(outcome);
             cvar.notify_all();
         }
     }
@@ -416,8 +417,8 @@ mod tests {
     #[test]
     fn coordinator_single_copier_then_waiter() {
         let coord = CopyUpCoordinator::new();
-        assert!(matches!(coord.begin("a.txt").unwrap(), CopyUpRole::Copier));
-        let state = match coord.begin("A.txt").unwrap() {
+        assert!(matches!(coord.begin("a.txt"), CopyUpRole::Copier));
+        let state = match coord.begin("A.txt") {
             CopyUpRole::Waiter(state) => state,
             CopyUpRole::Copier => panic!("second begin must wait"),
         };
@@ -428,9 +429,9 @@ mod tests {
                 faulted: false,
             },
         );
-        let outcome = CopyUpCoordinator::wait(&state).unwrap();
+        let outcome = CopyUpCoordinator::wait(&state);
         assert!(!outcome.faulted);
-        assert!(matches!(coord.begin("a.txt").unwrap(), CopyUpRole::Copier));
+        assert!(matches!(coord.begin("a.txt"), CopyUpRole::Copier));
     }
 
     #[test]
@@ -441,9 +442,9 @@ mod tests {
         let b = write_file(root, "b.txt");
 
         let slot = TransferSlot::new(fs::File::open(&a).unwrap(), a.clone());
-        assert_eq!(slot.current_path().unwrap(), a);
-        let old = slot.swap(fs::File::open(&b).unwrap(), b.clone()).unwrap();
-        assert_eq!(slot.current_path().unwrap(), b);
+        assert_eq!(slot.current_path(), a);
+        let old = slot.swap(fs::File::open(&b).unwrap(), b.clone());
+        assert_eq!(slot.current_path(), b);
 
         use std::io::Read as _;
         let mut buf = [0u8; 1];
