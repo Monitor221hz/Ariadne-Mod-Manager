@@ -7,9 +7,9 @@ repository.workspace = true
 
 [dependencies]
 ariadne-vfs.workspace = true
-camino = "1"
-parking_lot = "0.12"
-scopeguard = "1"
+camino = "1.2.6"
+parking_lot = "0.12.5"
+scopeguard = "1.2.0"
 uncased = "0.9.10"
 
 [target.'cfg(windows)'.dependencies]
@@ -17,7 +17,7 @@ winfsp = { version = "0.13.1", features = ["windows-62", "system"] }
 winfsp-sys = "=0.12.1"
 windows = { version = "0.62", features = ["Win32_Storage_FileSystem", "Win32_Security_Authorization", "Win32_Foundation", "Win32_System_IO", "Wdk_Storage_FileSystem"] }
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winfsp = { version = "0.13.1", features = ["windows-62"] }
 winfsp-sys = "=0.12.1"
 
