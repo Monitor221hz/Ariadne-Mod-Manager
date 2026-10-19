@@ -82,6 +82,7 @@ impl<T> VirtualNode<T> {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct VirtualTree<T> {
     nodes: SlotMap<NodeId, VirtualNode<T>>,
     root: NodeId,

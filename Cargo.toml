@@ -9,3 +9,6 @@ repository = "https://github.com/Monitor221hz/Ariadne-Mod-Manager"
 
 # [workspace.lints.rust]
 # missing_docs = "warn"
+
+[workspace.dependencies]
+ariadne-vfs = { path = "crates/ariadne-vfs" }
