@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     fs::{self, OpenOptions},
     io::ErrorKind,
     os::windows::{
@@ -8,22 +7,23 @@ use std::{
         raw::HANDLE,
     },
     sync::{
-        Arc, Condvar, Mutex, RwLock,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use ariadne_vfs::{
-    layer::{Priority, Provider},
     tree::{
-        NodeFlags, NodeId, VirtualTree, components,
+        NodeFlags, NodeId, VirtualTree,
         link::{LinkFlags, link_dir},
+        writeback::{
+            self, CopyUpCoordinator, CopyUpOutcome, CopyUpRole, TransferSlot, remove_whiteout,
+        },
     },
-    vfs::{DiskEntry, SharedVirtualTree, VFSSettings, WHITEOUT_EXT},
+    vfs::{DiskEntry, SharedVirtualTree, VFSSettings},
     wildcard,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use uncased::{AsUncased, Uncased};
 use windows::{
     Wdk::Storage::FileSystem::{
         FILE_ALLOCATION_INFORMATION, FILE_DIRECTORY_FILE, FileAllocationInformation,
@@ -65,7 +65,6 @@ type Result<T> = winfsp::Result<T>;
 
 const ALLOCATION_UNIT: u64 = 4096;
 
-/// Default `FileInfoTimeout`/`DirInfoTimeout` from the C# `OverlayFileSystemOptions`.
 const DEFAULT_INFO_TIMEOUT_MS: u32 = 60_000;
 
 pub fn lfs_get_security(
@@ -124,41 +123,20 @@ pub fn lfs_set_allocation_size(handle: HANDLE, new_size: u64) -> winfsp::Result<
     Ok(())
 }
 
-struct CreateTarget {
-    node: NodeId,
-    provider: Provider,
-    priority: Priority,
-    root: Utf8PathBuf,
-    depth: usize,
-}
-
-fn resolve_create_target(tree: &VirtualTree<Arc<DiskEntry>>, path: &str) -> Option<CreateTarget> {
-    let root = tree.find("")?;
-    let mut target = tree
-        .flags_of(root)
-        .contains(NodeFlags::CREATE_TARGET)
-        .then_some((root, 0usize));
-    for (i, id) in tree.walk_resolvable_from(root, path).enumerate() {
-        if tree.flags_of(id).contains(NodeFlags::CREATE_TARGET) {
-            target = Some((id, i + 1));
-        }
-    }
-    let (node, depth) = target?;
-    let layers = tree.layers_of(node);
-    Some(CreateTarget {
-        node,
-        provider: layers.top_provider_owned()?,
-        priority: layers.top_priority_owned()?,
-        root: tree.data_of(node)?.path.clone(),
-        depth,
-    })
-}
-
 fn open_backing(path: &Utf8Path, access: u32) -> Result<fs::File> {
     OpenOptions::new()
         .access_mode(access)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
         .custom_flags(FILE_FLAG_RANDOM_ACCESS.0)
+        .open(path)
+        .map_err(|io| FspError::IO(io.kind()))
+}
+
+fn open_for_security(path: &Utf8Path) -> Result<fs::File> {
+    OpenOptions::new()
+        .access_mode(READ_CONTROL.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)
         .map_err(|io| FspError::IO(io.kind()))
 }
@@ -213,25 +191,10 @@ fn set_basic_info_at_path(
     )
 }
 
-struct CopyState {
-    replacement: Option<Utf8PathBuf>,
-    faulted: bool,
-}
-
 pub struct OverlayFileSystem {
     tree: SharedVirtualTree,
     settings: VFSSettings,
-    copies: Mutex<HashMap<Uncased<'static>, Arc<(Mutex<Option<CopyState>>, Condvar)>>>,
-}
-
-fn find_create_target_root(tree: &VirtualTree<Arc<DiskEntry>>) -> Option<NodeId> {
-    fn visit(tree: &VirtualTree<Arc<DiskEntry>>, id: NodeId) -> Option<NodeId> {
-        if tree.flags_of(id).contains(NodeFlags::CREATE_TARGET) {
-            return Some(id);
-        }
-        tree.children_of(id).find_map(|child| visit(tree, child))
-    }
-    visit(tree, tree.find("")?)
+    copies: CopyUpCoordinator,
 }
 
 impl OverlayFileSystem {
@@ -239,7 +202,7 @@ impl OverlayFileSystem {
         Self {
             tree,
             settings,
-            copies: Mutex::new(HashMap::new()),
+            copies: CopyUpCoordinator::new(),
         }
     }
 
@@ -260,9 +223,8 @@ impl OverlayFileSystem {
             .flush_and_purge_on_cleanup(true)
             .volume_serial_number(0);
 
-        // Volume creation time comes from the create-target root, if any.
         if let Ok(tree) = self.tree.read()
-            && let Some(root) = find_create_target_root(&tree)
+            && let Some(root) = writeback::find_create_target_root(&tree)
             && let Some(entry) = tree.data_of(root)
             && let Ok(metadata) = fs::metadata(&entry.path)
         {
@@ -277,31 +239,7 @@ impl OverlayFileSystem {
             .tree
             .write()
             .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-        let Some(target) = resolve_create_target(&tree, vpath) else {
-            return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
-        };
-
-        let mut physical = target.root.clone();
-        physical.extend(components(vpath).skip(target.depth));
-        fs::create_dir_all(&physical).map_err(|io| FspError::IO(io.kind()))?;
-
-        let marker = format!("{physical}.{WHITEOUT_EXT}");
-        if let Err(io) = fs::remove_file(&marker)
-            && io.kind() != ErrorKind::NotFound
-        {
-            return Err(FspError::IO(io.kind()));
-        }
-
-        tree.push_dir_layer(
-            vpath,
-            Some(Arc::new(DiskEntry {
-                path: physical.clone(),
-            })),
-            NodeFlags::NONE,
-            &target.provider,
-            target.priority,
-        );
-        Ok(physical)
+        Ok(writeback::materialize_dir(&mut tree, vpath)?)
     }
 
     fn copy_up(&self, path: &str, access: u32, slot: &TransferSlot) -> Result<()> {
@@ -309,122 +247,261 @@ impl OverlayFileSystem {
             return Ok(());
         }
 
-        let (source, target_physical, provider, priority) = {
+        let Some(plan) = ({
             let tree = self
                 .tree
                 .read()
                 .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-            let Some(node) = tree.find_resolvable(path) else {
-                return Err(FspError::IO(ErrorKind::NotFound));
-            };
-            let Some(entry) = tree.data_of(node) else {
-                return Ok(());
-            };
-            let Some(target) = resolve_create_target(&tree, path) else {
-                return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
-            };
-            if entry.path.starts_with(&target.root) {
-                return Ok(()); // already in the sink
-            }
-            let mut target_physical = target.root.clone();
-            target_physical.extend(components(path).skip(target.depth));
-            (
-                entry.path.clone(),
-                target_physical,
-                target.provider,
-                target.priority,
-            )
+            writeback::plan_copy_up(&tree, path)?
+        }) else {
+            return Ok(());
         };
 
-        let mut copies = self
-            .copies
-            .lock()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-        if let Some(state) = copies.get(path.as_uncased()) {
-            let state = state.clone();
-            drop(copies);
-
-            let (lock, cvar) = &*state;
-            let mut guard = lock.lock().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-            while guard.is_none() {
-                guard = cvar
-                    .wait(guard)
-                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+        let Some(target) = plan.target else {
+            // rebind the handle if it still points at the pre-copy-up file
+            if slot.current_path()? != plan.source {
+                slot.swap(open_backing(&plan.source, access)?, plan.source)?;
             }
-            let (faulted, replacement) = {
-                let outcome = guard.as_ref().expect("completed copy has an outcome");
-                (outcome.faulted, outcome.replacement.clone())
-            };
-            drop(guard);
-
-            if faulted {
-                // one condvar wait, then at most one copy attempt, then return. Depth 2 max for an uncontended retry.
-                return self.copy_up(path, access, slot);
-            }
-            let replacement = replacement.expect("successful copy has a replacement path");
-            slot.swap(open_backing(&replacement, access)?)?;
             return Ok(());
+        };
+
+        match self.copies.begin(path)? {
+            CopyUpRole::Waiter(state) => {
+                let outcome = CopyUpCoordinator::wait(&state)?;
+                if outcome.faulted {
+                    return self.copy_up(path, access, slot);
+                }
+                let replacement = outcome
+                    .replacement
+                    .expect("successful copy has a replacement path");
+                slot.swap(open_backing(&replacement, access)?, replacement)?;
+                Ok(())
+            }
+            CopyUpRole::Copier => {
+                let result = (|| -> Result<Utf8PathBuf> {
+                    writeback::execute_copy_up(&plan.source, &target.physical)?;
+
+                    slot.swap(
+                        open_backing(&target.physical, access)?,
+                        target.physical.clone(),
+                    )?;
+
+                    let mut tree = self
+                        .tree
+                        .write()
+                        .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                    tree.push_file_layer(
+                        path,
+                        Arc::new(DiskEntry {
+                            path: target.physical.clone(),
+                        }),
+                        NodeFlags::NONE,
+                        &target.provider,
+                        target.priority.clone(),
+                    );
+                    Ok(target.physical)
+                })();
+
+                self.copies.complete(
+                    path,
+                    CopyUpOutcome {
+                        replacement: result.as_ref().ok().cloned(),
+                        faulted: result.is_err(),
+                    },
+                );
+
+                result.map(|_| ())
+            }
+        }
+    }
+
+    fn open_path(&self, path: &str, granted_access: u32) -> Result<(OpenHandle, FileInfo)> {
+        let tree = self
+            .tree
+            .read()
+            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+
+        let Some(node) = tree.find_resolvable(path) else {
+            return Err(FspError::IO(ErrorKind::NotFound));
+        };
+
+        let entry = tree.data_of(node);
+
+        if tree.is_dir_of(node) {
+            match entry {
+                Some(entry) => {
+                    let metadata =
+                        fs::metadata(&entry.path).map_err(|io| FspError::IO(io.kind()))?;
+                    Ok((
+                        OpenHandle::Directory {
+                            vpath: RwLock::new(path.to_owned()),
+                            node,
+                            path: RwLock::new(Some(entry.path.clone())),
+                            dir_buffer: DirBuffer::new(),
+                            pending_delete: AtomicBool::new(false),
+                        },
+                        file_info_from_metadata(&metadata),
+                    ))
+                }
+                None => Ok((
+                    OpenHandle::Directory {
+                        vpath: RwLock::new(path.to_owned()),
+                        node,
+                        path: RwLock::new(None),
+                        dir_buffer: DirBuffer::new(),
+                        pending_delete: AtomicBool::new(false),
+                    },
+                    FileInfo {
+                        file_attributes: FILE_ATTRIBUTE_DIRECTORY.0,
+                        ..Default::default()
+                    },
+                )),
+            }
+        } else {
+            let Some(entry) = entry else {
+                return Err(FspError::IO(ErrorKind::NotFound));
+            };
+
+            let file = OpenOptions::new()
+                .access_mode(granted_access)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(FILE_FLAG_RANDOM_ACCESS.0)
+                .open(&entry.path)
+                .map_err(|io| FspError::IO(io.kind()))?;
+
+            let metadata = file.metadata().map_err(|io| FspError::IO(io.kind()))?;
+            Ok((
+                OpenHandle::File {
+                    path: RwLock::new(path.to_owned()),
+                    access: granted_access,
+                    file: TransferSlot::new(file, entry.path.clone()),
+                    pending_delete: AtomicBool::new(false),
+                },
+                file_info_from_metadata(&metadata),
+            ))
+        }
+    }
+
+    fn create_path(
+        &self,
+        path: &str,
+        create_options: u32,
+        granted_access: u32,
+        file_attributes: u32,
+        security_descriptor: Option<&[std::ffi::c_void]>,
+    ) -> Result<(OpenHandle, FileInfo)> {
+        let mut tree = self
+            .tree
+            .write()
+            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+
+        if tree.find_resolvable(path).is_some() {
+            return Err(FspError::IO(ErrorKind::AlreadyExists));
         }
 
-        copies.insert(
-            Uncased::from_owned(path.to_owned()),
-            Arc::new((Mutex::new(None), Condvar::new())),
-        );
-        drop(copies);
+        let (target, physical) = writeback::prepare_create_path(&mut tree, path)?;
+        let provider = &target.provider;
+        let priority = &target.priority;
 
-        let result = (|| -> Result<Utf8PathBuf> {
-            if let Some(parent) = target_physical.parent() {
+        let security = |handle: HANDLE| -> winfsp::Result<()> {
+            if let Some(sd) = security_descriptor {
+                lfs_set_security(
+                    handle,
+                    (OWNER_SECURITY_INFORMATION
+                        | GROUP_SECURITY_INFORMATION
+                        | DACL_SECURITY_INFORMATION)
+                        .0,
+                    PSECURITY_DESCRIPTOR(sd.as_ptr().cast_mut()),
+                )?;
+            }
+            Ok(())
+        };
+
+        if create_options & FILE_DIRECTORY_FILE.0 != 0 {
+            if physical.exists() {
+                return Err(FspError::IO(ErrorKind::AlreadyExists));
+            }
+            fs::create_dir_all(&physical).map_err(|io| FspError::IO(io.kind()))?;
+
+            let dir = OpenOptions::new()
+                .access_mode((READ_CONTROL | WRITE_DAC | WRITE_OWNER).0)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(&physical)
+                .map_err(|io| FspError::IO(io.kind()))?;
+            security(dir.as_raw_handle())?;
+
+            let node = tree.push_dir_layer(
+                path,
+                Some(Arc::new(DiskEntry {
+                    path: physical.clone(),
+                })),
+                NodeFlags::NONE,
+                provider,
+                priority.clone(),
+            );
+
+            let metadata = fs::metadata(&physical).map_err(|io| FspError::IO(io.kind()))?;
+            Ok((
+                OpenHandle::Directory {
+                    vpath: RwLock::new(path.to_owned()),
+                    node,
+                    path: RwLock::new(Some(physical)),
+                    dir_buffer: DirBuffer::new(),
+                    pending_delete: AtomicBool::new(false),
+                },
+                file_info_from_metadata(&metadata),
+            ))
+        } else {
+            if let Some(parent) = physical.parent() {
                 fs::create_dir_all(parent).map_err(|io| FspError::IO(io.kind()))?;
             }
-            fs::copy(&source, &target_physical).map_err(|io| FspError::IO(io.kind()))?;
 
-            let marker = format!("{target_physical}.{WHITEOUT_EXT}");
-            if let Err(io) = fs::remove_file(&marker)
-                && io.kind() != ErrorKind::NotFound
-            {
-                return Err(FspError::IO(io.kind()));
+            let mut options = OpenOptions::new();
+            options
+                .write(true)
+                .access_mode(granted_access | FILE_WRITE_ATTRIBUTES.0)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+                .custom_flags(FILE_FLAG_RANDOM_ACCESS.0);
+            if physical.exists() {
+                options.create(true).truncate(true);
+            } else {
+                options.create_new(true);
             }
+            let file = options
+                .open(&physical)
+                .map_err(|io| FspError::IO(io.kind()))?;
+            security(file.as_raw_handle())?;
+            set_basic_info_on_handle(
+                file.as_raw_handle(),
+                file_attributes | FILE_ATTRIBUTE_ARCHIVE.0,
+                0,
+                0,
+                0,
+                0,
+            )?;
 
-            slot.swap(open_backing(&target_physical, access)?)?;
-
-            let mut tree = self
-                .tree
-                .write()
-                .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
             tree.push_file_layer(
                 path,
                 Arc::new(DiskEntry {
-                    path: target_physical.clone(),
+                    path: physical.clone(),
                 }),
                 NodeFlags::NONE,
-                &provider,
-                priority,
+                provider,
+                priority.clone(),
             );
-            Ok(target_physical)
-        })();
 
-        let mut copies = self
-            .copies
-            .lock()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-        if let Some(state) = copies.remove(path.as_uncased()) {
-            let (lock, cvar) = &*state;
-            if let Ok(mut outcome) = lock.lock() {
-                *outcome = Some(match &result {
-                    Ok(replacement) => CopyState {
-                        replacement: Some(replacement.clone()),
-                        faulted: false,
-                    },
-                    Err(_) => CopyState {
-                        replacement: None,
-                        faulted: true,
-                    },
-                });
-            }
-            cvar.notify_all();
+            let metadata = file.metadata().map_err(|io| FspError::IO(io.kind()))?;
+            Ok((
+                OpenHandle::File {
+                    path: RwLock::new(path.to_owned()),
+                    access: granted_access | FILE_WRITE_ATTRIBUTES.0,
+                    file: TransferSlot::new(file, physical.clone()),
+                    pending_delete: AtomicBool::new(false),
+                },
+                file_info_from_metadata(&metadata),
+            ))
         }
-
-        result.map(|_| ())
     }
 }
 
@@ -443,30 +520,6 @@ fn file_info_from_metadata(metadata: &fs::Metadata) -> FileInfo {
     }
 }
 
-pub struct TransferSlot(RwLock<Arc<fs::File>>);
-
-impl TransferSlot {
-    fn new(file: fs::File) -> Self {
-        Self(RwLock::new(Arc::new(file)))
-    }
-
-    fn begin_transfer(&self) -> Result<Arc<fs::File>> {
-        Ok(self
-            .0
-            .read()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?
-            .clone())
-    }
-
-    fn swap(&self, file: fs::File) -> Result<Arc<fs::File>> {
-        let mut guard = self
-            .0
-            .write()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-        Ok(std::mem::replace(&mut *guard, Arc::new(file)))
-    }
-}
-
 fn file_info_for_node(tree: &VirtualTree<Arc<DiskEntry>>, id: NodeId) -> winfsp::Result<FileInfo> {
     match tree.data_of(id) {
         Some(entry) => {
@@ -478,6 +531,28 @@ fn file_info_for_node(tree: &VirtualTree<Arc<DiskEntry>>, id: NodeId) -> winfsp:
             ..Default::default()
         }),
     }
+}
+
+fn for_each_dir_entry(
+    tree: &VirtualTree<Arc<DiskEntry>>,
+    node: NodeId,
+    pattern: Option<&str>,
+    sink: &mut dyn FnMut(&str, FileInfo) -> Result<()>,
+) -> Result<()> {
+    for (name, id) in [(".", node), ("..", tree.parent_of(node).unwrap_or(node))] {
+        sink(name, file_info_for_node(tree, id)?)?;
+    }
+
+    for child in tree.visible_children_of(node) {
+        let name = tree.name_of(child);
+        if let Some(pattern) = pattern
+            && !wildcard::is_match(name, pattern)
+        {
+            continue;
+        }
+        sink(name, file_info_for_node(tree, child)?)?;
+    }
+    Ok(())
 }
 
 pub enum OpenHandle {
@@ -541,11 +616,7 @@ impl FileSystemContext for OverlayFileSystem {
             });
         };
 
-        let file = OpenOptions::new()
-            .access_mode(READ_CONTROL.0)
-            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-            .open(&entry.path)
-            .map_err(|io| FspError::IO(io.kind()))?;
+        let file = open_for_security(&entry.path)?;
 
         let attributes = file
             .metadata()
@@ -580,69 +651,8 @@ impl FileSystemContext for OverlayFileSystem {
         granted_access: FILE_ACCESS_RIGHTS,
         file_info: &mut winfsp::filesystem::OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
-        let path = file_name.to_string_lossy();
-        let tree = self
-            .tree
-            .read()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-
-        let Some(node) = tree.find_resolvable(&path) else {
-            return Err(FspError::IO(ErrorKind::NotFound));
-        };
-
-        let entry = tree.data_of(node);
-
-        let handle = if tree.is_dir_of(node) {
-            match entry {
-                Some(entry) => {
-                    let metadata =
-                        fs::metadata(&entry.path).map_err(|io| FspError::IO(io.kind()))?;
-                    *file_info.as_mut() = file_info_from_metadata(&metadata);
-                    OpenHandle::Directory {
-                        vpath: RwLock::new(path),
-                        node,
-                        path: RwLock::new(Some(entry.path.clone())),
-                        dir_buffer: DirBuffer::new(),
-                        pending_delete: AtomicBool::new(false),
-                    }
-                }
-                None => {
-                    *file_info.as_mut() = FileInfo {
-                        file_attributes: FILE_ATTRIBUTE_DIRECTORY.0,
-                        ..Default::default()
-                    };
-                    OpenHandle::Directory {
-                        vpath: RwLock::new(path),
-                        node,
-                        path: RwLock::new(None),
-                        dir_buffer: DirBuffer::new(),
-                        pending_delete: AtomicBool::new(false),
-                    }
-                }
-            }
-        } else {
-            let Some(entry) = entry else {
-                return Err(FspError::IO(ErrorKind::NotFound));
-            };
-
-            let file = OpenOptions::new()
-                .access_mode(granted_access)
-                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-                .custom_flags(FILE_FLAG_RANDOM_ACCESS.0)
-                .open(&entry.path)
-                .map_err(|io| FspError::IO(io.kind()))?;
-
-            let metadata = file.metadata().map_err(|io| FspError::IO(io.kind()))?;
-            *file_info.as_mut() = file_info_from_metadata(&metadata);
-
-            OpenHandle::File {
-                path: RwLock::new(path),
-                access: granted_access,
-                file: TransferSlot::new(file),
-                pending_delete: AtomicBool::new(false),
-            }
-        };
-
+        let (handle, info) = self.open_path(&file_name.to_string_lossy(), granted_access)?;
+        *file_info.as_mut() = info;
         Ok(handle)
     }
 
@@ -658,164 +668,15 @@ impl FileSystemContext for OverlayFileSystem {
         _extra_buffer_is_reparse_point: bool,
         file_info: &mut winfsp::filesystem::OpenFileInfo,
     ) -> winfsp::Result<Self::FileContext> {
-        use std::fmt::Write as _;
-
-        let path = file_name.to_string_lossy();
-        let mut tree = self
-            .tree
-            .write()
-            .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
-
-        if tree.find_resolvable(&path).is_some() {
-            return Err(FspError::IO(ErrorKind::AlreadyExists));
-        }
-
-        let Some(CreateTarget {
-            node: target,
-            provider,
-            priority,
-            root: target_root,
-            depth,
-        }) = resolve_create_target(&tree, &path)
-        else {
-            return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
-        };
-
-        let mut physical = target_root.clone();
-        let mut virtual_prefix: Option<String> = None;
-        let mut marker = String::new();
-
-        let mut rest = components(&path).skip(depth).peekable();
-        while let Some(comp) = rest.next() {
-            physical.push(comp);
-
-            marker.clear();
-            let _ = write!(marker, "{physical}.{WHITEOUT_EXT}");
-            if let Err(io) = fs::remove_file(&marker)
-                && io.kind() != ErrorKind::NotFound
-            {
-                return Err(FspError::IO(io.kind()));
-            }
-
-            if rest.peek().is_none() {
-                break;
-            }
-
-            let vprefix = virtual_prefix.get_or_insert_with(|| tree.path_of(target));
-            if !vprefix.is_empty() {
-                vprefix.push('\\');
-            }
-            vprefix.push_str(comp);
-            if tree.find(vprefix).is_some_and(|id| !tree.is_visible_of(id)) {
-                tree.push_dir_layer(
-                    vprefix,
-                    Some(Arc::new(DiskEntry {
-                        path: physical.clone(),
-                    })),
-                    NodeFlags::NONE,
-                    &provider,
-                    priority.clone(),
-                );
-            }
-        }
-        drop(rest);
-
-        let security = |handle: HANDLE| -> winfsp::Result<()> {
-            if let Some(sd) = security_descriptor {
-                lfs_set_security(
-                    handle,
-                    (OWNER_SECURITY_INFORMATION
-                        | GROUP_SECURITY_INFORMATION
-                        | DACL_SECURITY_INFORMATION)
-                        .0,
-                    PSECURITY_DESCRIPTOR(sd.as_ptr().cast_mut()),
-                )?;
-            }
-            Ok(())
-        };
-
-        if create_options & FILE_DIRECTORY_FILE.0 != 0 {
-            if physical.exists() {
-                return Err(FspError::IO(ErrorKind::AlreadyExists));
-            }
-            fs::create_dir_all(&physical).map_err(|io| FspError::IO(io.kind()))?;
-
-            let dir = OpenOptions::new()
-                .access_mode((READ_CONTROL | WRITE_DAC | WRITE_OWNER).0)
-                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-                .open(&physical)
-                .map_err(|io| FspError::IO(io.kind()))?;
-            security(dir.as_raw_handle())?;
-
-            let node = tree.push_dir_layer(
-                &path,
-                Some(Arc::new(DiskEntry {
-                    path: physical.clone(),
-                })),
-                NodeFlags::NONE,
-                &provider,
-                priority,
-            );
-
-            let metadata = fs::metadata(&physical).map_err(|io| FspError::IO(io.kind()))?;
-            *file_info.as_mut() = file_info_from_metadata(&metadata);
-
-            Ok(OpenHandle::Directory {
-                vpath: RwLock::new(path),
-                node,
-                path: RwLock::new(Some(physical)),
-                dir_buffer: DirBuffer::new(),
-                pending_delete: AtomicBool::new(false),
-            })
-        } else {
-            if let Some(parent) = physical.parent() {
-                fs::create_dir_all(parent).map_err(|io| FspError::IO(io.kind()))?;
-            }
-
-            let mut options = OpenOptions::new();
-            options
-                .access_mode(granted_access | FILE_WRITE_ATTRIBUTES.0)
-                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-                .custom_flags(FILE_FLAG_RANDOM_ACCESS.0);
-            if physical.exists() {
-                options.create(true).truncate(true);
-            } else {
-                options.create_new(true);
-            }
-            let file = options
-                .open(&physical)
-                .map_err(|io| FspError::IO(io.kind()))?;
-            security(file.as_raw_handle())?;
-            set_basic_info_on_handle(
-                file.as_raw_handle(),
-                file_attributes | FILE_ATTRIBUTE_ARCHIVE.0,
-                0,
-                0,
-                0,
-                0,
-            )?;
-
-            tree.push_file_layer(
-                &path,
-                Arc::new(DiskEntry {
-                    path: physical.clone(),
-                }),
-                NodeFlags::NONE,
-                &provider,
-                priority,
-            );
-
-            let metadata = file.metadata().map_err(|io| FspError::IO(io.kind()))?;
-            *file_info.as_mut() = file_info_from_metadata(&metadata);
-
-            Ok(OpenHandle::File {
-                path: RwLock::new(path),
-                access: granted_access | FILE_WRITE_ATTRIBUTES.0,
-                file: TransferSlot::new(file),
-                pending_delete: AtomicBool::new(false),
-            })
-        }
+        let (handle, info) = self.create_path(
+            &file_name.to_string_lossy(),
+            create_options,
+            granted_access,
+            file_attributes,
+            security_descriptor,
+        )?;
+        *file_info.as_mut() = info;
+        Ok(handle)
     }
 
     fn overwrite(
@@ -1033,15 +894,13 @@ impl FileSystemContext for OverlayFileSystem {
                 .write()
                 .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
 
-            let Some(target) = resolve_create_target(&tree, &path) else {
+            let Some(target) = writeback::resolve_create_target(&tree, &path) else {
                 return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
             };
 
-            let mut whiteout = target.root.clone();
-            whiteout.extend(components(&path).skip(target.depth));
-            let whiteout = format!("{whiteout}.{WHITEOUT_EXT}");
+            let whiteout = writeback::whiteout_path(&target.physical_path(&path));
 
-            if let Some(parent) = Utf8Path::new(&whiteout).parent() {
+            if let Some(parent) = whiteout.parent() {
                 fs::create_dir_all(parent).map_err(|io| FspError::IO(io.kind()))?;
             }
             fs::File::create(&whiteout).map_err(|io| FspError::IO(io.kind()))?;
@@ -1086,21 +945,15 @@ impl FileSystemContext for OverlayFileSystem {
                 };
                 let src_physical = src_entry.path.clone();
 
-                let Some(target) = resolve_create_target(&tree, &new_path) else {
+                let Some(target) = writeback::resolve_create_target(&tree, &new_path) else {
                     return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
                 };
-                let mut dest_physical = target.root.clone();
-                dest_physical.extend(components(&new_path).skip(target.depth));
+                let dest_physical = target.physical_path(&new_path);
 
                 if let Some(parent) = dest_physical.parent() {
                     fs::create_dir_all(parent).map_err(|io| FspError::IO(io.kind()))?;
                 }
-                let marker = format!("{dest_physical}.{WHITEOUT_EXT}");
-                if let Err(io) = fs::remove_file(&marker)
-                    && io.kind() != ErrorKind::NotFound
-                {
-                    return Err(FspError::IO(io.kind()));
-                }
+                remove_whiteout(&dest_physical)?;
 
                 unsafe {
                     MoveFileExW(
@@ -1143,8 +996,8 @@ impl FileSystemContext for OverlayFileSystem {
                         return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND.0));
                     };
 
-                    let Some(sink_root) =
-                        find_create_target_root(&tree).and_then(|root| tree.data_of(root))
+                    let Some(sink_root) = writeback::find_create_target_root(&tree)
+                        .and_then(|root| tree.data_of(root))
                     else {
                         return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
                     };
@@ -1163,11 +1016,10 @@ impl FileSystemContext for OverlayFileSystem {
                         return Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED.0));
                     };
 
-                    let Some(target) = resolve_create_target(&tree, &new_path) else {
+                    let Some(target) = writeback::resolve_create_target(&tree, &new_path) else {
                         return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED.0));
                     };
-                    let mut dest_physical = target.root.clone();
-                    dest_physical.extend(components(&new_path).skip(target.depth));
+                    let dest_physical = target.physical_path(&new_path);
 
                     (
                         src_entry.path.clone(),
@@ -1180,12 +1032,7 @@ impl FileSystemContext for OverlayFileSystem {
                 if let Some(parent) = dest_physical.parent() {
                     fs::create_dir_all(parent).map_err(|io| FspError::IO(io.kind()))?;
                 }
-                let marker = format!("{dest_physical}.{WHITEOUT_EXT}");
-                if let Err(io) = fs::remove_file(&marker)
-                    && io.kind() != ErrorKind::NotFound
-                {
-                    return Err(FspError::IO(io.kind()));
-                }
+                remove_whiteout(&dest_physical)?;
 
                 if dest_physical.exists() {
                     if !replace_if_exists {
@@ -1245,8 +1092,21 @@ impl FileSystemContext for OverlayFileSystem {
         let ptr = PSECURITY_DESCRIPTOR(security_descriptor.as_mut_ptr());
 
         let needed = match context {
-            OpenHandle::File { file: slot, .. } => {
-                lfs_get_security(slot.begin_transfer()?.as_raw_handle(), mask, ptr, len)?
+            OpenHandle::File { path, .. } => {
+                // the I/O handle may lack READ_CONTROL so query by path
+                let path = path.read().map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let tree = self
+                    .tree
+                    .read()
+                    .map_err(|_| FspError::IO(ErrorKind::Deadlock))?;
+                let Some(node) = tree.find_resolvable(&path) else {
+                    return Err(FspError::IO(ErrorKind::NotFound));
+                };
+                let Some(entry) = tree.data_of(node) else {
+                    return Err(FspError::IO(ErrorKind::NotFound));
+                };
+                let file = open_for_security(&entry.path)?;
+                lfs_get_security(file.as_raw_handle(), mask, ptr, len)?
             }
             OpenHandle::Directory { vpath, path, .. } => {
                 let mut guard = path
@@ -1260,11 +1120,7 @@ impl FileSystemContext for OverlayFileSystem {
                 }
                 let physical = guard.as_ref().expect("placeholder was materialized");
 
-                let dir = OpenOptions::new()
-                    .access_mode(READ_CONTROL.0)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
-                    .open(physical)
-                    .map_err(|io| FspError::IO(io.kind()))?;
+                let dir = open_for_security(physical)?;
                 lfs_get_security(dir.as_raw_handle(), mask, ptr, len)?
             }
         };
@@ -1369,30 +1225,14 @@ impl FileSystemContext for OverlayFileSystem {
             let mut dirinfo = DirInfo::<255>::new();
             let mut name_buf: Vec<u16> = Vec::new();
 
-            for (name, id) in [(".", *node), ("..", tree.parent_of(*node).unwrap_or(*node))] {
+            for_each_dir_entry(&tree, *node, pattern.as_deref(), &mut |name, info| {
                 dirinfo.reset();
                 name_buf.clear();
                 name_buf.extend(name.encode_utf16());
                 dirinfo.set_name_raw(name_buf.as_slice())?;
-                *dirinfo.file_info_mut() = file_info_for_node(&tree, id)?;
-                dirlock.write(&mut dirinfo)?;
-            }
-
-            for child in tree.visible_children_of(*node) {
-                let name = tree.name_of(child);
-                if let Some(pattern) = &pattern
-                    && !wildcard::is_match(name, pattern)
-                {
-                    continue;
-                }
-
-                dirinfo.reset();
-                name_buf.clear();
-                name_buf.extend(name.encode_utf16());
-                dirinfo.set_name_raw(name_buf.as_slice())?;
-                *dirinfo.file_info_mut() = file_info_for_node(&tree, child)?;
-                dirlock.write(&mut dirinfo)?;
-            }
+                *dirinfo.file_info_mut() = info;
+                dirlock.write(&mut dirinfo)
+            })?;
         }
 
         Ok(dir_buffer.read(marker, buffer))
@@ -1422,5 +1262,601 @@ impl FileSystemContext for OverlayFileSystem {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ariadne_vfs::layer::{Priority, Provider};
+    use ariadne_vfs::tree::link::{LinkFlags, link_dir, link_file};
+    use widestring::U16CString;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    };
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        overwrite_dir: Utf8PathBuf,
+        mod_b_dir: Utf8PathBuf,
+        fs: OverlayFileSystem,
+        tree: SharedVirtualTree,
+    }
+
+    fn write_file(dir: &Utf8Path, rel: &str, content: &str) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+    }
+
+    fn fixture() -> Fixture {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            winfsp::winfsp_init().expect("WinFsp must be installed to run these tests");
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let base = root.join("base");
+        let mod_a = root.join("modA");
+        let mod_b = root.join("modB");
+        let overwrite = root.join("overwrite");
+        fs::create_dir_all(&overwrite).unwrap();
+
+        write_file(&base, "readme.txt", "base-readme");
+        write_file(&base, "textures/armor.dds", "base-armor");
+        write_file(&mod_a, "textures/armor.dds", "modA-armor");
+        write_file(&mod_a, "meshes/sword.nif", "modA-mesh");
+        write_file(&mod_b, "textures/armor.dds", "modB-armor");
+        write_file(&mod_b, "scripts/deep/only.txt", "modB-script");
+
+        let providers: Vec<Provider> = ["base", "modA", "modB", "overwrite"]
+            .into_iter()
+            .map(|p| Provider(p.into()))
+            .collect();
+
+        let mut prios = Vec::new();
+        let mut prio = Priority::first();
+        for _ in &providers {
+            prios.push(prio.clone());
+            prio = prio.after();
+        }
+
+        let mut tree = VirtualTree::new();
+        for (dir, i) in [(&base, 0), (&mod_a, 1), (&mod_b, 2)] {
+            link_dir(
+                &mut tree,
+                dir,
+                "",
+                LinkFlags::RECURSIVE,
+                &providers[i],
+                prios[i].clone(),
+            )
+            .unwrap();
+        }
+        link_dir(
+            &mut tree,
+            &overwrite,
+            "",
+            LinkFlags::RECURSIVE | LinkFlags::CREATE_TARGET | LinkFlags::WHITEOUTS,
+            &providers[3],
+            prios[3].clone(),
+        )
+        .unwrap();
+        link_file(
+            &mut tree,
+            &mod_b.join("scripts/deep/only.txt"),
+            "virtual/deep/only.txt",
+            &providers[2],
+            prios[2].clone(),
+        );
+
+        let tree = Arc::new(RwLock::new(tree));
+        let settings = VFSSettings {
+            copy_up: true,
+            mount_point: "X:\\".into(),
+            output: None,
+            in_place_path: None,
+        };
+        let fs = OverlayFileSystem::new(tree.clone(), settings);
+        Fixture {
+            _tmp: tmp,
+            overwrite_dir: overwrite,
+            mod_b_dir: mod_b,
+            fs,
+            tree,
+        }
+    }
+
+    fn open(fx: &Fixture, path: &str, access: u32) -> OpenHandle {
+        fx.fs.open_path(path, access).unwrap().0
+    }
+
+    fn read_all(fx: &Fixture, path: &str) -> Vec<u8> {
+        let h = open(fx, path, FILE_GENERIC_READ.0);
+        let mut info = FileInfo::default();
+        fx.fs.get_file_info(&h, &mut info).unwrap();
+        let mut buf = vec![0u8; info.file_size as usize];
+        let n = fx.fs.read(&h, &mut buf, 0).unwrap();
+        buf.truncate(n as usize);
+        buf
+    }
+
+    fn u16c(s: &str) -> U16CString {
+        U16CString::from_str(s).unwrap()
+    }
+
+    fn dir_names(fx: &Fixture, path: &str, pattern: Option<&str>) -> Vec<String> {
+        let tree = fx.tree.read().unwrap();
+        let node = tree.find_resolvable(path).unwrap();
+        let mut names = Vec::new();
+        for_each_dir_entry(&tree, node, pattern, &mut |name, _| {
+            names.push(name.to_string());
+            Ok(())
+        })
+        .unwrap();
+        names
+    }
+
+    fn overwrite_is_empty(fx: &Fixture) -> bool {
+        fs::read_dir(&fx.overwrite_dir).unwrap().next().is_none()
+    }
+
+    #[test]
+    fn open_resolves_to_highest_priority_layer() {
+        let fx = fixture();
+        assert_eq!(read_all(&fx, "textures/armor.dds"), b"modB-armor");
+    }
+
+    #[test]
+    fn open_resolves_base_only_file() {
+        let fx = fixture();
+        assert_eq!(read_all(&fx, "readme.txt"), b"base-readme");
+    }
+
+    #[test]
+    fn open_readonly_never_copies_to_overwrite() {
+        let fx = fixture();
+        let _ = read_all(&fx, "meshes/sword.nif");
+        assert!(overwrite_is_empty(&fx));
+    }
+
+    #[test]
+    fn open_write_access_without_writing_copies_nothing() {
+        let fx = fixture();
+        let _h = open(
+            &fx,
+            "textures/armor.dds",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        assert!(overwrite_is_empty(&fx));
+    }
+
+    #[test]
+    fn write_triggers_copy_up_into_overwrite() {
+        let fx = fixture();
+        let h = open(
+            &fx,
+            "textures/armor.dds",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        let mut info = FileInfo::default();
+        let n = fx.fs.write(&h, b"Z", 0, false, false, &mut info).unwrap();
+        assert_eq!(n, 1);
+
+        let sink = fx.overwrite_dir.join("textures/armor.dds");
+        assert_eq!(fs::read(&sink).unwrap(), b"ZodB-armor");
+        assert_eq!(
+            fs::read(fx.mod_b_dir.join("textures/armor.dds")).unwrap(),
+            b"modB-armor"
+        );
+        assert_eq!(read_all(&fx, "textures/armor.dds"), b"ZodB-armor");
+    }
+
+    #[test]
+    fn create_new_file_lands_in_overwrite() {
+        let fx = fixture();
+        let (h, info) = fx
+            .fs
+            .create_path(
+                "saves/slot1.sav",
+                0,
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(h, OpenHandle::File { .. }));
+        assert_eq!(
+            info.file_attributes & FILE_ATTRIBUTE_ARCHIVE.0,
+            FILE_ATTRIBUTE_ARCHIVE.0
+        );
+        assert!(fx.overwrite_dir.join("saves/slot1.sav").exists());
+        assert!(
+            fx.tree
+                .read()
+                .unwrap()
+                .find_resolvable("saves/slot1.sav")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn create_deep_path_makes_placeholders_and_physical_dirs() {
+        let fx = fixture();
+        fx.fs
+            .create_path("newdir/deep/file.txt", 0, FILE_GENERIC_WRITE.0, 0, None)
+            .unwrap();
+        assert!(fx.overwrite_dir.join("newdir/deep/file.txt").exists());
+        let tree = fx.tree.read().unwrap();
+        let dir = tree.find("newdir").unwrap();
+        assert!(tree.is_dir_of(dir));
+        assert!(tree.data_of(dir).is_none());
+    }
+
+    #[test]
+    fn create_existing_returns_collision() {
+        let fx = fixture();
+        assert!(
+            fx.fs
+                .create_path("readme.txt", 0, FILE_GENERIC_WRITE.0, 0, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn create_directory_in_overwrite() {
+        let fx = fixture();
+        let (h, info) = fx
+            .fs
+            .create_path("saves", FILE_DIRECTORY_FILE.0, FILE_GENERIC_READ.0, 0, None)
+            .unwrap();
+        assert!(matches!(h, OpenHandle::Directory { .. }));
+        assert_eq!(
+            info.file_attributes & FILE_ATTRIBUTE_DIRECTORY.0,
+            FILE_ATTRIBUTE_DIRECTORY.0
+        );
+        assert!(fx.overwrite_dir.join("saves").is_dir());
+    }
+
+    #[test]
+    fn delete_masks_file_with_marker_and_hides_tree_entry() {
+        let fx = fixture();
+        let h = open(&fx, "readme.txt", FILE_GENERIC_READ.0);
+        fx.fs.set_delete(&h, &u16c("readme.txt"), true).unwrap();
+        fx.fs.cleanup(&h, Some(&u16c("readme.txt")), 0x01);
+
+        assert!(fx.overwrite_dir.join("readme.txt.snip").exists());
+        assert!(
+            fx.tree
+                .read()
+                .unwrap()
+                .find_resolvable("readme.txt")
+                .is_none()
+        );
+        assert!(fx.tree.read().unwrap().find("readme.txt").is_some());
+
+        assert!(fx._tmp.path().join("base/readme.txt").exists());
+    }
+
+    #[test]
+    fn set_delete_nonempty_dir_refused() {
+        let fx = fixture();
+        let h = open(&fx, "textures", FILE_GENERIC_READ.0);
+        let err = fx.fs.set_delete(&h, &u16c("textures"), true).unwrap_err();
+        assert_eq!(err.to_ntstatus(), STATUS_DIRECTORY_NOT_EMPTY.0);
+    }
+
+    #[test]
+    fn rename_moves_into_sink_and_rekeys_tree() {
+        let fx = fixture();
+        let h = open(
+            &fx,
+            "meshes/sword.nif",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        fx.fs
+            .rename(
+                &h,
+                &u16c("meshes/sword.nif"),
+                &u16c("meshes/blade.nif"),
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            fs::read(fx.overwrite_dir.join("meshes/blade.nif")).unwrap(),
+            b"modA-mesh"
+        );
+        assert!(
+            fx.tree
+                .read()
+                .unwrap()
+                .find_resolvable("meshes/sword.nif")
+                .is_none()
+        );
+        assert!(
+            fx.tree
+                .read()
+                .unwrap()
+                .find_resolvable("meshes/blade.nif")
+                .is_some()
+        );
+
+        let mut buf = [0u8; 9];
+        let n = fx.fs.read(&h, &mut buf, 0).unwrap();
+        assert_eq!(&buf[..n as usize], b"modA-mesh");
+
+        assert!(fx.mod_b_dir.join("meshes").exists() == false);
+    }
+
+    #[test]
+    fn rename_mod_directory_refused() {
+        let fx = fixture();
+        let h = open(&fx, "textures", FILE_GENERIC_READ.0);
+        let err = fx
+            .fs
+            .rename(&h, &u16c("textures"), &u16c("textures2"), false)
+            .unwrap_err();
+        assert_eq!(err.to_ntstatus(), STATUS_NOT_SUPPORTED.0);
+    }
+
+    #[test]
+    fn copy_up_consumes_stale_marker() {
+        let fx = fixture();
+        let stale = fx.overwrite_dir.join("textures/armor.dds.snip");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, b"").unwrap();
+
+        let h = open(
+            &fx,
+            "textures/armor.dds",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        let mut info = FileInfo::default();
+        fx.fs.write(&h, b"Z", 0, false, false, &mut info).unwrap();
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn create_at_hidden_path_overwrites_physical_remnant() {
+        let fx = fixture();
+        let h = open(&fx, "readme.txt", FILE_GENERIC_READ.0);
+        fx.fs.set_delete(&h, &u16c("readme.txt"), true).unwrap();
+        fx.fs.cleanup(&h, Some(&u16c("readme.txt")), 0x01);
+        drop(h);
+
+        let (h, _) = fx
+            .fs
+            .create_path(
+                "readme.txt",
+                0,
+                FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(
+            fx.tree
+                .read()
+                .unwrap()
+                .find_resolvable("readme.txt")
+                .is_some()
+        );
+        assert!(!fx.overwrite_dir.join("readme.txt.snip").exists());
+        drop(h);
+    }
+
+    #[test]
+    fn read_beyond_eof_returns_zero() {
+        let fx = fixture();
+        let h = open(&fx, "readme.txt", FILE_GENERIC_READ.0);
+        let mut buf = [0u8; 4];
+        assert_eq!(fx.fs.read(&h, &mut buf, 10_000).unwrap(), 0);
+    }
+
+    #[test]
+    fn get_security_works_without_read_control_on_handle() {
+        let fx = fixture();
+        let h = open(&fx, "readme.txt", FILE_GENERIC_READ.0);
+        let mut buf = vec![0u8; 4096];
+        let needed = {
+            let sd = unsafe { &mut *(buf.as_mut_slice() as *mut [u8] as *mut [std::ffi::c_void]) };
+            fx.fs.get_security(&h, Some(sd)).unwrap()
+        };
+        assert!(needed > 0);
+        assert!(needed as usize <= buf.len());
+    }
+
+    #[test]
+    fn get_security_by_name_returns_attributes() {
+        let fx = fixture();
+        let sec = fx
+            .fs
+            .get_security_by_name(&u16c("textures"), None, |_| None)
+            .unwrap();
+        assert_eq!(
+            sec.attributes & FILE_ATTRIBUTE_DIRECTORY.0,
+            FILE_ATTRIBUTE_DIRECTORY.0
+        );
+    }
+
+    #[test]
+    fn get_security_by_name_missing_path_returns_notfound() {
+        let fx = fixture();
+        assert!(
+            fx.fs
+                .get_security_by_name(&u16c("missing.txt"), None, |_| None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn open_missing_path_returns_notfound() {
+        let fx = fixture();
+        assert!(fx.fs.open_path("missing.txt", FILE_GENERIC_READ.0).is_err());
+    }
+
+    #[test]
+    fn read_directory_enumerates_union() {
+        let fx = fixture();
+        let names = dir_names(&fx, "", None);
+        assert!(names.contains(&"readme.txt".to_string()));
+        assert!(names.contains(&"textures".to_string()));
+        assert!(names.contains(&"meshes".to_string()));
+    }
+
+    #[test]
+    fn read_directory_dot_entries_first() {
+        let fx = fixture();
+        let names = dir_names(&fx, "", None);
+        assert_eq!(&names[..2], [".", ".."]);
+    }
+
+    #[test]
+    fn read_directory_pattern_filters() {
+        let fx = fixture();
+        let names = dir_names(&fx, "textures", Some("*.dds"));
+        assert!(names.contains(&"armor.dds".to_string()));
+        assert!(!names.contains(&"readme.txt".to_string()));
+    }
+
+    #[test]
+    fn set_basic_info_on_mod_file_applies_in_place_without_copy_up() {
+        let fx = fixture();
+        let h = open(
+            &fx,
+            "textures/armor.dds",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        let mut info = FileInfo::default();
+        fx.fs
+            .set_basic_info(&h, FILE_ATTRIBUTE_READONLY.0, 0, 0, 0, 0, &mut info)
+            .unwrap();
+        assert!(overwrite_is_empty(&fx));
+        let attrs = fs::metadata(fx.mod_b_dir.join("textures/armor.dds"))
+            .unwrap()
+            .file_attributes();
+        assert_eq!(attrs & FILE_ATTRIBUTE_READONLY.0, FILE_ATTRIBUTE_READONLY.0);
+
+        fx.fs
+            .set_basic_info(&h, FILE_ATTRIBUTE_NORMAL.0, 0, 0, 0, 0, &mut info)
+            .unwrap();
+    }
+
+    #[test]
+    fn set_basic_info_on_placeholder_dir_materializes_it() {
+        let fx = fixture();
+        let h = open(&fx, "virtual", FILE_GENERIC_READ.0);
+        let mut info = FileInfo::default();
+        fx.fs
+            .set_basic_info(&h, FILE_ATTRIBUTE_NORMAL.0, 0, 0, 0, 0, &mut info)
+            .unwrap();
+        assert!(fx.overwrite_dir.join("virtual").is_dir());
+        let tree = fx.tree.read().unwrap();
+        let node = tree.find("virtual").unwrap();
+        assert_eq!(
+            tree.data_of(node).unwrap().path,
+            fx.overwrite_dir.join("virtual")
+        );
+    }
+
+    #[test]
+    fn get_file_info_survives_backing_deleted_after_open() {
+        let fx = fixture();
+        let h = open(&fx, "readme.txt", FILE_GENERIC_READ.0);
+        let mut before = FileInfo::default();
+        fx.fs.get_file_info(&h, &mut before).unwrap();
+        fs::remove_file(fx.overwrite_dir.parent().unwrap().join("base/readme.txt")).unwrap();
+        let mut after = FileInfo::default();
+        fx.fs.get_file_info(&h, &mut after).unwrap();
+        assert_eq!(before.file_size, after.file_size);
+    }
+
+    #[test]
+    fn concurrent_writes_copy_up_exactly_once() {
+        let fx = fixture();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let h = open(
+                        &fx,
+                        "textures/armor.dds",
+                        FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                    );
+                    let mut info = FileInfo::default();
+                    fx.fs.write(&h, b"Z", 0, false, false, &mut info).unwrap();
+                });
+            }
+        });
+        let sink = fx.overwrite_dir.join("textures/armor.dds");
+        assert_eq!(fs::read(&sink).unwrap(), b"ZodB-armor");
+        assert_eq!(
+            fs::read(fx.mod_b_dir.join("textures/armor.dds")).unwrap(),
+            b"modB-armor"
+        );
+    }
+
+    #[test]
+    fn write_after_copy_up_completed_redirects_stale_handle() {
+        let fx = fixture();
+        let a = open(
+            &fx,
+            "textures/armor.dds",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+        let b = open(
+            &fx,
+            "textures/armor.dds",
+            FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+        );
+
+        let mut info = FileInfo::default();
+        fx.fs.write(&a, b"Z", 0, false, false, &mut info).unwrap();
+        // b was opened before the copy-up: its handle must be rebound, not write to the mod's file
+        fx.fs.write(&b, b"Y", 1, false, false, &mut info).unwrap();
+
+        assert_eq!(
+            fs::read(fx.overwrite_dir.join("textures/armor.dds")).unwrap(),
+            b"ZYdB-armor"
+        );
+        assert_eq!(
+            fs::read(fx.mod_b_dir.join("textures/armor.dds")).unwrap(),
+            b"modB-armor"
+        );
+    }
+
+    #[test]
+    fn copy_up_in_flight_does_not_deadlock_other_ops() {
+        let fx = fixture();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let h = open(
+                    &fx,
+                    "textures/armor.dds",
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                );
+                let mut info = FileInfo::default();
+                fx.fs.write(&h, b"Z", 0, false, false, &mut info).unwrap();
+            });
+            s.spawn(|| {
+                let h = open(
+                    &fx,
+                    "textures/armor.dds",
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                );
+                let mut info = FileInfo::default();
+                fx.fs.set_file_size(&h, 4, false, &mut info).unwrap();
+            });
+            s.spawn(|| {
+                let h = open(
+                    &fx,
+                    "meshes/sword.nif",
+                    FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0,
+                );
+                let mut info = FileInfo::default();
+                fx.fs.overwrite(&h, 0, false, 0, None, &mut info).unwrap();
+            });
+        });
     }
 }
