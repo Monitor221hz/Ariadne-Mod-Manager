@@ -126,6 +126,7 @@ dependencies = [
  "log",
  "parking_lot",
  "scopeguard",
+ "tempfile",
 ]
 
 [[package]]

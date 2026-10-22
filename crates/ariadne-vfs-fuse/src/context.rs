@@ -220,7 +220,7 @@ impl FuseOverlayFileSystem {
 
     fn notify_writeback(&self, provider: &Provider, path: &str) {
         if let Some(events) = &self.settings.writeback_events {
-            events.send(provider, path);
+            events.send(provider, path.trim_start_matches('/'));
         }
     }
 
@@ -254,6 +254,167 @@ impl FuseOverlayFileSystem {
         self.copy_up_path(vpath)?;
         let physical = self.physical_for_attrs(vpath)?;
         OpenOptions::new().write(true).open(physical)?.set_len(size)
+    }
+
+    fn delete_path(&self, vpath: &str, dir: bool) -> Result<(), Errno> {
+        let mut tree = self.tree.write();
+        let Some(node) = tree.find_resolvable(vpath) else {
+            return Err(Errno::ENOENT);
+        };
+        if dir {
+            if !tree.is_dir_of(node) {
+                return Err(Errno::ENOTDIR);
+            }
+            if tree.visible_children_of(node).next().is_some() {
+                return Err(Errno::ENOTEMPTY);
+            }
+        } else if tree.is_dir_of(node) {
+            return Err(Errno::EISDIR);
+        }
+        let Some(target) = writeback::resolve_create_target(&tree, vpath) else {
+            return Err(Errno::EACCES);
+        };
+        let whiteout = writeback::whiteout_path(&target.physical_path(vpath));
+        if let Some(w_parent) = whiteout.parent()
+            && let Err(e) = fs::create_dir_all(w_parent)
+        {
+            return Err(errno_from(e));
+        }
+        if let Err(e) = fs::File::create(&whiteout) {
+            return Err(errno_from(e));
+        }
+        tree.push_delete_layer(vpath, &target.provider, target.priority.clone());
+        drop(tree);
+        self.notify_writeback(&target.provider, vpath);
+        Ok(())
+    }
+
+    fn rename_path(&self, src_vpath: &str, dest_vpath: &str, noreplace: bool) -> Result<(), Errno> {
+        let tree = self.tree.read();
+        let Some(src_node) = tree.find_resolvable(src_vpath) else {
+            return Err(Errno::ENOENT);
+        };
+        if noreplace && tree.find_resolvable(dest_vpath).is_some() {
+            return Err(Errno::EEXIST);
+        }
+
+        if tree.is_dir_of(src_node) {
+            let Some(sink_root) =
+                writeback::find_create_target_root(&tree).and_then(|root| tree.data_of(root))
+            else {
+                return Err(Errno::EACCES);
+            };
+
+            let mut stack = vec![src_node];
+            while let Some(id) = stack.pop() {
+                if let Some(entry) = tree.data_of(id)
+                    && !entry.path.starts_with(&sink_root.path)
+                {
+                    return Err(Errno::ENOTSUP);
+                }
+                stack.extend(tree.visible_children_of(id));
+            }
+
+            let Some(src_backing) = tree.data_of(src_node) else {
+                return Err(Errno::ENOSYS);
+            };
+            let src_physical = &src_backing.path;
+
+            let Some(target) = writeback::resolve_create_target(&tree, dest_vpath) else {
+                return Err(Errno::EACCES);
+            };
+            let dest_physical = target.physical_path(dest_vpath);
+
+            if let Some(dest_physical_parent) = dest_physical.parent()
+                && let Err(e) = fs::create_dir_all(dest_physical_parent)
+            {
+                return Err(errno_from(e));
+            }
+            if let Err(e) = writeback::remove_whiteout(&dest_physical) {
+                return Err(errno_from(e));
+            }
+            if let Err(e) = fs::rename(src_physical, &dest_physical) {
+                return Err(errno_from(e));
+            };
+            drop(tree);
+            let mut tree = self.tree.write();
+            if let Err(e) = link_dir(
+                &mut tree,
+                &dest_physical,
+                dest_vpath,
+                LinkFlags::RECURSIVE | LinkFlags::WHITEOUTS,
+                &target.provider,
+                target.priority.clone(),
+            ) {
+                return Err(errno_from(e));
+            }
+            tree.push_delete_layer(src_vpath, &target.provider, target.priority);
+            drop(tree);
+
+            self.handles.read().rewrite_paths(src_vpath, dest_vpath);
+            self.notify_writeback(&target.provider, src_vpath);
+            Ok(())
+        } else {
+            let open_files = self.handles.read().files_at(src_vpath);
+            drop(tree);
+
+            if let Some(first) = open_files.first() {
+                let OpenHandle::File { file, access, .. } = first.as_ref() else {
+                    unreachable!("files_at only returns file handles")
+                };
+                self.copy_up(src_vpath, *access, file).map_err(errno_from)?;
+            } else {
+                self.copy_up_path(src_vpath).map_err(errno_from)?;
+            }
+
+            let (src_physical, provider, priority, dest_physical) = {
+                let tree = self.tree.read();
+                let Some(src_node) = tree.find_resolvable(src_vpath) else {
+                    return Err(Errno::ENOENT);
+                };
+                let Some(src_backing) = tree.data_of(src_node) else {
+                    return Err(Errno::ENOENT);
+                };
+                let Some(target) = writeback::resolve_create_target(&tree, dest_vpath) else {
+                    return Err(Errno::EACCES);
+                };
+                (
+                    src_backing.path.clone(),
+                    target.provider.clone(),
+                    target.priority.clone(),
+                    target.physical_path(dest_vpath),
+                )
+            };
+
+            if let Some(dest_parent) = dest_physical.parent()
+                && let Err(e) = fs::create_dir_all(dest_parent)
+            {
+                return Err(errno_from(e));
+            }
+            if let Err(e) = writeback::remove_whiteout(&dest_physical) {
+                return Err(errno_from(e));
+            }
+            if let Err(e) = fs::rename(&src_physical, &dest_physical) {
+                return Err(errno_from(e));
+            }
+
+            let mut tree = self.tree.write();
+            tree.push_file_layer(
+                dest_vpath,
+                Arc::new(DiskEntry {
+                    path: dest_physical,
+                }),
+                NodeFlags::NONE,
+                &provider,
+                priority.clone(),
+            );
+            tree.push_delete_layer(src_vpath, &provider, priority);
+            drop(tree);
+
+            self.handles.read().rewrite_paths(src_vpath, dest_vpath);
+            self.notify_writeback(&provider, src_vpath);
+            Ok(())
+        }
     }
 
     fn copy_up_path(&self, path: &str) -> io::Result<Option<Utf8PathBuf>> {
@@ -944,38 +1105,13 @@ impl Filesystem for FuseOverlayFileSystem {
             return;
         };
         let vpath = entry.full_path();
-        let mut tree = self.tree.write();
-        let Some(node) = tree.find_resolvable(vpath.as_str()) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        if !tree.is_dir_of(node) {
-            reply.error(Errno::ENOTDIR);
-            return;
+        match self.delete_path(vpath.as_str(), true) {
+            Ok(()) => {
+                self.inodes.unlink(parent.0, name);
+                reply.ok();
+            }
+            Err(e) => reply.error(e),
         }
-        if tree.visible_children_of(node).next().is_some() {
-            reply.error(Errno::ENOTEMPTY);
-            return;
-        }
-        let Some(target) = writeback::resolve_create_target(&tree, vpath.as_str()) else {
-            reply.error(Errno::EACCES);
-            return;
-        };
-        let whiteout = writeback::whiteout_path(&target.physical_path(vpath.as_str()));
-        if let Some(w_parent) = whiteout.parent()
-            && let Err(e) = fs::create_dir_all(w_parent)
-        {
-            reply.error(errno_from(e));
-            return;
-        }
-        if let Err(e) = fs::File::create(&whiteout) {
-            reply.error(errno_from(e));
-            return;
-        }
-        tree.push_delete_layer(vpath.as_str(), &target.provider, target.priority.clone());
-        self.inodes.unlink(parent.0, name);
-        self.notify_writeback(&target.provider, vpath.as_str());
-        reply.ok();
     }
 
     fn unlink(
@@ -990,34 +1126,13 @@ impl Filesystem for FuseOverlayFileSystem {
             return;
         };
         let vpath = entry.full_path();
-        let mut tree = self.tree.write();
-        let Some(node) = tree.find_resolvable(vpath.as_str()) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        if tree.is_dir_of(node) {
-            reply.error(Errno::EISDIR);
-            return;
+        match self.delete_path(vpath.as_str(), false) {
+            Ok(()) => {
+                self.inodes.unlink(parent.0, name);
+                reply.ok();
+            }
+            Err(e) => reply.error(e),
         }
-        let Some(target) = writeback::resolve_create_target(&tree, vpath.as_str()) else {
-            reply.error(Errno::EACCES);
-            return;
-        };
-        let whiteout = writeback::whiteout_path(&target.physical_path(vpath.as_str()));
-        if let Some(w_parent) = whiteout.parent()
-            && let Err(e) = fs::create_dir_all(w_parent)
-        {
-            reply.error(errno_from(e));
-            return;
-        }
-        if let Err(e) = fs::File::create(&whiteout) {
-            reply.error(errno_from(e));
-            return;
-        }
-        tree.push_delete_layer(vpath.as_str(), &target.provider, target.priority.clone());
-        self.inodes.unlink(parent.0, name);
-        self.notify_writeback(&target.provider, vpath.as_str());
-        reply.ok();
     }
 
     fn rename(
@@ -1050,164 +1165,21 @@ impl Filesystem for FuseOverlayFileSystem {
         };
         let src_vpath = src_entry.full_path();
         let dest_vpath = dest_entry.full_path();
-        let tree = self.tree.read();
-        let Some(src_node) = tree.find_resolvable(src_vpath.as_str()) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        if flags.contains(RenameFlags::RENAME_NOREPLACE)
-            && tree.find_resolvable(dest_vpath.as_str()).is_some()
-        {
-            reply.error(Errno::EEXIST);
-            return;
-        }
         if flags.contains(RenameFlags::RENAME_WHITEOUT | RenameFlags::RENAME_EXCHANGE) {
             reply.error(Errno::ENOSYS);
             return;
         }
 
-        if tree.is_dir_of(src_node) {
-            let Some(sink_root) =
-                writeback::find_create_target_root(&tree).and_then(|root| tree.data_of(root))
-            else {
-                reply.error(Errno::EACCES);
-                return;
-            };
-
-            let mut stack = vec![src_node];
-            while let Some(id) = stack.pop() {
-                if let Some(entry) = tree.data_of(id)
-                    && !entry.path.starts_with(&sink_root.path)
-                {
-                    reply.error(Errno::ENOTSUP);
-                    return;
-                }
-                stack.extend(tree.visible_children_of(id));
+        match self.rename_path(
+            src_vpath.as_str(),
+            dest_vpath.as_str(),
+            flags.contains(RenameFlags::RENAME_NOREPLACE),
+        ) {
+            Ok(()) => {
+                let _ = self.inodes.rename(parent.0, name, newparent.0, newname);
+                reply.ok();
             }
-
-            let Some(src_backing) = tree.data_of(src_node) else {
-                reply.error(Errno::ENOSYS);
-                return;
-            };
-
-            let src_physical = &src_backing.path;
-
-            let Some(target) = writeback::resolve_create_target(&tree, dest_vpath.as_str()) else {
-                reply.error(Errno::EACCES);
-                return;
-            };
-            let dest_physical = target.physical_path(dest_vpath.as_str());
-
-            if let Some(dest_physical_parent) = dest_physical.parent()
-                && let Err(e) = fs::create_dir_all(dest_physical_parent)
-            {
-                reply.error(errno_from(e));
-                return;
-            }
-            if let Err(e) = writeback::remove_whiteout(&dest_physical) {
-                reply.error(errno_from(e));
-                return;
-            }
-            if let Err(e) = fs::rename(src_physical, &dest_physical) {
-                reply.error(errno_from(e));
-                return;
-            };
-            drop(tree);
-            let mut tree = self.tree.write();
-            if let Err(e) = link_dir(
-                &mut tree,
-                &dest_physical,
-                dest_vpath.as_str(),
-                LinkFlags::RECURSIVE | LinkFlags::WHITEOUTS,
-                &target.provider,
-                target.priority.clone(),
-            ) {
-                reply.error(errno_from(e));
-                return;
-            }
-            tree.push_delete_layer(src_vpath.as_str(), &target.provider, target.priority);
-            drop(tree);
-
-            let _ = self.inodes.rename(parent.0, name, newparent.0, newname);
-            self.handles
-                .read()
-                .rewrite_paths(src_vpath.as_str(), dest_vpath.as_str());
-            self.notify_writeback(&target.provider, src_vpath.as_str());
-            reply.ok();
-        } else {
-            let open_files = self.handles.read().files_at(src_vpath.as_str());
-            drop(tree);
-
-            if let Some(first) = open_files.first() {
-                let OpenHandle::File { file, access, .. } = first.as_ref() else {
-                    unreachable!("files_at only returns file handles")
-                };
-                if let Err(e) = self.copy_up(src_vpath.as_str(), *access, file) {
-                    reply.error(errno_from(e));
-                    return;
-                }
-            } else if let Err(e) = self.copy_up_path(src_vpath.as_str()) {
-                reply.error(errno_from(e));
-                return;
-            }
-
-            let (src_physical, provider, priority, dest_physical) = {
-                let tree = self.tree.read();
-                let Some(src_node) = tree.find_resolvable(src_vpath.as_str()) else {
-                    reply.error(Errno::ENOENT);
-                    return;
-                };
-                let Some(src_backing) = tree.data_of(src_node) else {
-                    reply.error(Errno::ENOENT);
-                    return;
-                };
-                let Some(target) = writeback::resolve_create_target(&tree, dest_vpath.as_str())
-                else {
-                    reply.error(Errno::EACCES);
-                    return;
-                };
-                (
-                    src_backing.path.clone(),
-                    target.provider.clone(),
-                    target.priority.clone(),
-                    target.physical_path(dest_vpath.as_str()),
-                )
-            };
-
-            if let Some(dest_parent) = dest_physical.parent()
-                && let Err(e) = fs::create_dir_all(dest_parent)
-            {
-                reply.error(errno_from(e));
-                return;
-            }
-            if let Err(e) = writeback::remove_whiteout(&dest_physical) {
-                reply.error(errno_from(e));
-                return;
-            }
-            if let Err(e) = fs::rename(&src_physical, &dest_physical) {
-                reply.error(errno_from(e));
-                return;
-            }
-
-            let mut tree = self.tree.write();
-            tree.push_file_layer(
-                dest_vpath.as_str(),
-                Arc::new(DiskEntry {
-                    path: dest_physical,
-                }),
-                NodeFlags::NONE,
-                &provider,
-                priority.clone(),
-            );
-            tree.push_delete_layer(src_vpath.as_str(), &provider, priority);
-            drop(tree);
-
-            let _ = self.inodes.rename(parent.0, name, newparent.0, newname);
-            self.handles
-                .read()
-                .rewrite_paths(src_vpath.as_str(), dest_vpath.as_str());
-            self.notify_writeback(&provider, src_vpath.as_str());
-            reply.ok();
+            Err(e) => reply.error(e),
         }
     }
 
@@ -1414,5 +1386,501 @@ impl Filesystem for FuseOverlayFileSystem {
         reply: fuser::ReplyEmpty,
     ) {
         reply.error(Errno::ENOSYS);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ariadne_vfs::{
+        layer::{Priority, Provider},
+        tree::{
+            VirtualTree,
+            link::{LinkFlags, link_dir, link_file},
+        },
+        vfs::writeback_channel,
+    };
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        overwrite_dir: Utf8PathBuf,
+        mod_a_dir: Utf8PathBuf,
+        mod_b_dir: Utf8PathBuf,
+        fs: FuseOverlayFileSystem,
+        tree: SharedVirtualTree,
+    }
+
+    fn write_file(dir: &Utf8Path, rel: &str, content: &str) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, content).unwrap();
+    }
+
+    fn fixture() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(tmp.path()).unwrap();
+        let base = root.join("base");
+        let mod_a = root.join("modA");
+        let mod_b = root.join("modB");
+        let overwrite = root.join("overwrite");
+        fs::create_dir_all(&overwrite).unwrap();
+
+        write_file(&base, "readme.txt", "base-readme");
+        write_file(&base, "textures/armor.dds", "base-armor");
+        write_file(&mod_a, "textures/armor.dds", "modA-armor");
+        write_file(&mod_a, "meshes/sword.nif", "modA-mesh");
+        write_file(&mod_b, "textures/armor.dds", "modB-armor");
+        write_file(&mod_b, "scripts/deep/only.txt", "modB-script");
+
+        let providers: Vec<Provider> = ["base", "modA", "modB", "overwrite"]
+            .into_iter()
+            .map(|p| Provider(p.into()))
+            .collect();
+
+        let mut prios = Vec::new();
+        let mut prio = Priority::first();
+        for _ in &providers {
+            prios.push(prio.clone());
+            prio = prio.after();
+        }
+
+        let mut tree = VirtualTree::new();
+        for (dir, i) in [(&base, 0), (&mod_a, 1), (&mod_b, 2)] {
+            link_dir(
+                &mut tree,
+                dir,
+                "",
+                LinkFlags::RECURSIVE,
+                &providers[i],
+                prios[i].clone(),
+            )
+            .unwrap();
+        }
+        link_dir(
+            &mut tree,
+            &overwrite,
+            "",
+            LinkFlags::RECURSIVE | LinkFlags::CREATE_TARGET | LinkFlags::WHITEOUTS,
+            &providers[3],
+            prios[3].clone(),
+        )
+        .unwrap();
+        link_file(
+            &mut tree,
+            &mod_b.join("scripts/deep/only.txt"),
+            "virtual/deep/only.txt",
+            &providers[2],
+            prios[2].clone(),
+        );
+
+        let tree = Arc::new(RwLock::new(tree));
+        let settings = VFSSettings {
+            copy_up: true,
+            mount_point: "/mnt".into(),
+            output: None,
+            in_place_path: None,
+            writeback_events: None,
+        };
+        let fs = FuseOverlayFileSystem {
+            tree: tree.clone(),
+            settings,
+            copies: CopyUpCoordinator::new(),
+            inodes: INodeTable::new(),
+            handles: RwLock::new(HandleTable {
+                next_fh: 0,
+                map: HashMap::new(),
+            }),
+        };
+        Fixture {
+            _tmp: tmp,
+            overwrite_dir: overwrite,
+            mod_a_dir: mod_a,
+            mod_b_dir: mod_b,
+            fs,
+            tree,
+        }
+    }
+
+    fn file_handle(
+        fx: &Fixture,
+        vpath: &str,
+        physical: &Utf8Path,
+        access: OpenAccMode,
+    ) -> FileHandle {
+        let file = OpenOptions::new().read(true).open(physical).unwrap();
+        fx.fs.handles.write().insert(
+            OpenHandle::File {
+                path: RwLock::new(vpath.to_string()),
+                file: TransferSlot::new(file, physical.to_path_buf()),
+                access,
+            }
+            .into(),
+        )
+    }
+
+    fn overwrite_is_empty(fx: &Fixture) -> bool {
+        fs::read_dir(&fx.overwrite_dir).unwrap().next().is_none()
+    }
+
+    #[test]
+    fn resolve_attr_reports_union_and_placeholder() {
+        let fx = fixture();
+        let (is_dir, attr) = fx.fs.resolve_attr("textures/armor.dds").unwrap();
+        assert!(!is_dir);
+        assert_eq!(attr.size, "modB-armor".len() as u64);
+        assert_eq!(attr.kind, FileType::RegularFile);
+
+        let (is_dir, attr) = fx.fs.resolve_attr("virtual").unwrap();
+        assert!(is_dir);
+        assert_eq!(attr.kind, FileType::Directory);
+        assert_eq!(attr.perm, 0o755);
+
+        assert!(fx.fs.resolve_attr("missing.txt").is_err());
+    }
+
+    #[test]
+    fn copy_up_copies_into_overwrite_and_leaves_original() {
+        let fx = fixture();
+        let replacement = fx.fs.copy_up_path("textures/armor.dds").unwrap().unwrap();
+        assert_eq!(replacement, fx.overwrite_dir.join("textures/armor.dds"));
+        assert_eq!(fs::read(&replacement).unwrap(), b"modB-armor");
+        assert_eq!(
+            fs::read(fx.mod_b_dir.join("textures/armor.dds")).unwrap(),
+            b"modB-armor"
+        );
+
+        let again = fx.fs.copy_up_path("textures/armor.dds").unwrap().unwrap();
+        assert_eq!(again, replacement);
+    }
+
+    #[test]
+    fn copy_up_disabled_copies_nothing() {
+        let mut fx = fixture();
+        fx.fs.settings.copy_up = false;
+        assert_eq!(fx.fs.copy_up_path("textures/armor.dds").unwrap(), None);
+        assert!(overwrite_is_empty(&fx));
+    }
+
+    #[test]
+    fn copy_up_consumes_stale_marker() {
+        let fx = fixture();
+        let stale = fx.overwrite_dir.join("textures/armor.dds.snip");
+        fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        fs::write(&stale, b"").unwrap();
+
+        fx.fs.copy_up_path("textures/armor.dds").unwrap();
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn copy_up_fault_surfaces_error() {
+        let fx = fixture();
+        fs::remove_file(fx.mod_b_dir.join("textures/armor.dds")).unwrap();
+        assert!(fx.fs.copy_up_path("textures/armor.dds").is_err());
+    }
+
+    #[test]
+    fn concurrent_copy_up_exactly_once() {
+        let fx = fixture();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    fx.fs.copy_up_path("textures/armor.dds").unwrap();
+                });
+            }
+        });
+        let sink = fx.overwrite_dir.join("textures/armor.dds");
+        assert_eq!(fs::read(&sink).unwrap(), b"modB-armor");
+        assert_eq!(
+            fs::read(fx.mod_b_dir.join("textures/armor.dds")).unwrap(),
+            b"modB-armor"
+        );
+    }
+
+    #[test]
+    fn create_file_lands_in_overwrite() {
+        let fx = fixture();
+        let (saves_ino, _) = fx.fs.inodes.add_dir(1, OsStr::new("saves")).unwrap();
+        let (attr, _gen, handle) = fx
+            .fs
+            .create_file(
+                INodeNo(saves_ino),
+                OsStr::new("slot1.sav"),
+                0o644,
+                0,
+                libc::O_RDWR,
+            )
+            .unwrap();
+        assert_eq!(attr.kind, FileType::RegularFile);
+        assert!(matches!(handle, OpenHandle::File { .. }));
+        assert!(fx.overwrite_dir.join("saves/slot1.sav").exists());
+        assert!(fx.tree.read().find_resolvable("saves/slot1.sav").is_some());
+    }
+
+    #[test]
+    fn create_file_deep_path_creates_physical_dirs_and_placeholders() {
+        let fx = fixture();
+        let (newdir_ino, _) = fx.fs.inodes.add_dir(1, OsStr::new("newdir")).unwrap();
+        let (deep_ino, _) = fx
+            .fs
+            .inodes
+            .add_dir(newdir_ino, OsStr::new("deep"))
+            .unwrap();
+        fx.fs
+            .create_file(
+                INodeNo(deep_ino),
+                OsStr::new("file.txt"),
+                0o644,
+                0,
+                libc::O_RDWR,
+            )
+            .unwrap();
+        assert!(fx.overwrite_dir.join("newdir/deep/file.txt").exists());
+        let tree = fx.tree.read();
+        let dir = tree.find("newdir").unwrap();
+        assert!(tree.is_dir_of(dir));
+        assert!(tree.data_of(dir).is_none());
+    }
+
+    #[test]
+    fn create_file_existing_returns_collision() {
+        let fx = fixture();
+        let err = fx
+            .fs
+            .create_file(INodeNo(1), OsStr::new("readme.txt"), 0o644, 0, libc::O_RDWR)
+            .err()
+            .unwrap();
+        assert_eq!(err, Errno::EEXIST);
+    }
+
+    #[test]
+    fn create_file_over_deleted_remnant_truncates() {
+        let fx = fixture();
+        fx.fs.delete_path("readme.txt", false).unwrap();
+        assert!(fx.overwrite_dir.join("readme.txt.snip").exists());
+
+        let (attr, _gen, _handle) = fx
+            .fs
+            .create_file(INodeNo(1), OsStr::new("readme.txt"), 0o644, 0, libc::O_RDWR)
+            .unwrap();
+        assert_eq!(attr.size, 0);
+        assert!(fx.overwrite_dir.join("readme.txt").exists());
+        assert!(!fx.overwrite_dir.join("readme.txt.snip").exists());
+        assert!(fx.tree.read().find_resolvable("readme.txt").is_some());
+    }
+
+    #[test]
+    fn mknod_style_create_uses_readonly_access() {
+        let fx = fixture();
+        let (_attr, _gen, handle) = fx
+            .fs
+            .create_file(INodeNo(1), OsStr::new("node.txt"), 0o644, 0, 0)
+            .unwrap();
+        let OpenHandle::File { file, access, .. } = handle else {
+            panic!("expected file handle");
+        };
+        assert_eq!(access, OpenAccMode::O_RDONLY);
+        assert!(fx.overwrite_dir.join("node.txt").exists());
+        assert!(file.begin_transfer().write_at(b"x", 0).is_err());
+    }
+
+    #[test]
+    fn delete_path_masks_file_and_keeps_original() {
+        let fx = fixture();
+        fx.fs.delete_path("readme.txt", false).unwrap();
+
+        assert!(fx.overwrite_dir.join("readme.txt.snip").exists());
+        assert!(fx.tree.read().find_resolvable("readme.txt").is_none());
+        assert!(fx.tree.read().find("readme.txt").is_some());
+        assert!(fx._tmp.path().join("base/readme.txt").exists());
+    }
+
+    #[test]
+    fn delete_path_kind_checks() {
+        let fx = fixture();
+        assert_eq!(fx.fs.delete_path("textures", true), Err(Errno::ENOTEMPTY));
+        assert_eq!(fx.fs.delete_path("textures", false), Err(Errno::EISDIR));
+        assert_eq!(fx.fs.delete_path("readme.txt", true), Err(Errno::ENOTDIR));
+        assert_eq!(fx.fs.delete_path("missing.txt", false), Err(Errno::ENOENT));
+    }
+
+    #[test]
+    fn rename_file_moves_into_sink_and_rekeys_tree() {
+        let fx = fixture();
+        fx.fs
+            .rename_path("meshes/sword.nif", "meshes/blade.nif", false)
+            .unwrap();
+
+        assert_eq!(
+            fs::read(fx.overwrite_dir.join("meshes/blade.nif")).unwrap(),
+            b"modA-mesh"
+        );
+        assert_eq!(
+            fs::read(fx.mod_a_dir.join("meshes/sword.nif")).unwrap(),
+            b"modA-mesh"
+        );
+        let tree = fx.tree.read();
+        assert!(tree.find_resolvable("meshes/sword.nif").is_none());
+        assert!(tree.find_resolvable("meshes/blade.nif").is_some());
+    }
+
+    #[test]
+    fn rename_rewrites_open_handle_path_and_keeps_contents() {
+        let fx = fixture();
+        let physical = fx.mod_a_dir.join("meshes/sword.nif");
+        let fh = file_handle(&fx, "meshes/sword.nif", &physical, OpenAccMode::O_RDWR);
+
+        fx.fs
+            .rename_path("meshes/sword.nif", "meshes/blade.nif", false)
+            .unwrap();
+
+        let handle = fx.fs.handles.read().get(fh).unwrap();
+        let OpenHandle::File { path, file, .. } = handle.as_ref() else {
+            panic!("expected file handle");
+        };
+        assert_eq!(path.read().as_str(), "meshes/blade.nif");
+
+        let snapshot = file.begin_transfer();
+        let mut buf = [0u8; 9];
+        snapshot.read_at(&mut buf, 0).unwrap();
+        assert_eq!(&buf, b"modA-mesh");
+    }
+
+    #[test]
+    fn rename_mod_directory_refused() {
+        let fx = fixture();
+        let err = fx
+            .fs
+            .rename_path("textures", "textures2", false)
+            .unwrap_err();
+        assert_eq!(err, Errno::ENOTSUP);
+    }
+
+    #[test]
+    fn rename_sink_directory_moves_subtree() {
+        let fx = fixture();
+        writeback::materialize_dir(&mut fx.tree.write(), "data").unwrap();
+        let (data_ino, _) = fx.fs.inodes.add_dir(1, OsStr::new("data")).unwrap();
+        fx.fs
+            .create_file(
+                INodeNo(data_ino),
+                OsStr::new("file.txt"),
+                0o644,
+                0,
+                libc::O_RDWR,
+            )
+            .unwrap();
+
+        fx.fs.rename_path("data", "moved", false).unwrap();
+
+        assert!(fx.overwrite_dir.join("moved/file.txt").exists());
+        assert!(!fx.overwrite_dir.join("data").exists());
+        let tree = fx.tree.read();
+        assert!(tree.find_resolvable("data").is_none());
+        assert!(tree.find_resolvable("moved/file.txt").is_some());
+    }
+
+    #[test]
+    fn truncate_path_copy_ups_then_truncates() {
+        let fx = fixture();
+        fx.fs.truncate_path("textures/armor.dds", 4).unwrap();
+
+        let sink = fx.overwrite_dir.join("textures/armor.dds");
+        assert_eq!(fs::metadata(&sink).unwrap().len(), 4);
+        assert_eq!(fs::read(&sink).unwrap(), b"modB");
+        assert_eq!(
+            fs::read(fx.mod_b_dir.join("textures/armor.dds")).unwrap(),
+            b"modB-armor"
+        );
+    }
+
+    #[test]
+    fn physical_for_attrs_materializes_placeholder() {
+        let fx = fixture();
+        let physical = fx.fs.physical_for_attrs("virtual").unwrap();
+        assert_eq!(physical, fx.overwrite_dir.join("virtual"));
+        assert!(physical.is_dir());
+        let tree = fx.tree.read();
+        let node = tree.find("virtual").unwrap();
+        assert_eq!(tree.data_of(node).unwrap().path, physical);
+    }
+
+    #[test]
+    fn writeback_events_fire_in_order() {
+        let mut fx = fixture();
+        let (events, rx) = writeback_channel();
+        fx.fs.settings.writeback_events = Some(events);
+
+        let (saves_ino, _) = fx.fs.inodes.add_dir(1, OsStr::new("saves")).unwrap();
+        fx.fs
+            .create_file(
+                INodeNo(saves_ino),
+                OsStr::new("new.txt"),
+                0o644,
+                0,
+                libc::O_RDWR,
+            )
+            .unwrap();
+        fx.fs.copy_up_path("meshes/sword.nif").unwrap();
+        fx.fs.delete_path("readme.txt", false).unwrap();
+        fx.fs
+            .rename_path("meshes/sword.nif", "meshes/blade.nif", false)
+            .unwrap();
+
+        let events: Vec<_> = rx.try_iter().collect();
+        let paths: Vec<&str> = events.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "saves/new.txt",
+                "meshes/sword.nif",
+                "readme.txt",
+                "meshes/sword.nif"
+            ]
+        );
+        assert!(events.iter().all(|e| e.provider.0.as_ref() == "overwrite"));
+    }
+
+    #[test]
+    fn handle_table_files_at_and_rewrite_boundaries() {
+        let fx = fixture();
+        let physical = fx.mod_a_dir.join("meshes/sword.nif");
+        let exact = file_handle(&fx, "/foo", &physical, OpenAccMode::O_RDONLY);
+        let _prefix_sibling = file_handle(&fx, "/foobar", &physical, OpenAccMode::O_RDONLY);
+        let dir_fh = fx.fs.handles.write().insert(
+            OpenHandle::Directory {
+                vpath: RwLock::new("/foo".to_string()),
+                node: fx.tree.read().find("textures").unwrap(),
+                entries: OnceLock::new(),
+            }
+            .into(),
+        );
+
+        let found = fx.fs.handles.read().files_at("/foo");
+        assert_eq!(found.len(), 1);
+
+        fx.fs.handles.read().rewrite_paths("/foo", "/baz");
+
+        let handles = fx.fs.handles.read();
+        let exact_handle = handles.get(exact).unwrap();
+        let OpenHandle::File { path, .. } = exact_handle.as_ref() else {
+            panic!()
+        };
+        assert_eq!(path.read().as_str(), "/baz");
+        let dir_handle = handles.get(dir_fh).unwrap();
+        let OpenHandle::Directory { vpath, .. } = dir_handle.as_ref() else {
+            panic!()
+        };
+        assert_eq!(vpath.read().as_str(), "/baz");
+        assert_eq!(handles.map.len(), 3);
+        let sibling_paths: Vec<String> = handles
+            .map
+            .values()
+            .filter_map(|h| match h.as_ref() {
+                OpenHandle::File { path, .. } => Some(path.read().clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(sibling_paths.contains(&"/foobar".to_string()));
     }
 }
