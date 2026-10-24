@@ -8,13 +8,11 @@ repository.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 ariadne-usfr-rpc = { path = "../ariadne-usfr-rpc" }
 dll-syringe = { version = "0.18.2", default-features = false, features = ["payload-utils", "rpc-payload"] }
 retour = { version = "0.3.1", features = ["static-detour"] }
 widestring = "1.2.1"
-
-[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -27,5 +25,5 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
 ] }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 tempfile = "3.27.0"

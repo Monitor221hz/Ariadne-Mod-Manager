@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::{Read, Write};

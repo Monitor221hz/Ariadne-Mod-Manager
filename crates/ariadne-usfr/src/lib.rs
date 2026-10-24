@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 pub mod config;
 pub mod env;
 pub mod hooks;

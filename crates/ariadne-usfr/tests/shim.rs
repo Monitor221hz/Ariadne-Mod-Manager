@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::path::PathBuf;
 
 use ariadne_usfr::{RedirectConfig, config, env, hooks};

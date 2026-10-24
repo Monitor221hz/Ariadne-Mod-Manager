@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use std::path::Path;
 
 use ariadne_usfr_rpc::{CONFIGURE_PROCEDURE, ConfigureFn};

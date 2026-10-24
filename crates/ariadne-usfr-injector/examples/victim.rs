@@ -1,16 +1,27 @@
+#[cfg(windows)]
 use std::io::Read;
+#[cfg(windows)]
 use std::process::Command;
 
+#[cfg(windows)]
 use windows::Win32::System::Com::CoTaskMemFree;
+#[cfg(windows)]
 use windows::Win32::System::Environment::GetEnvironmentVariableW;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::*;
+#[cfg(windows)]
 use windows::core::w;
 
+#[cfg(not(windows))]
+fn main() {}
+
+#[cfg(windows)]
 fn wide_str(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
 
+#[cfg(windows)]
 fn main() {
     let child_mode = std::env::args().any(|a| a == "--child");
     if !child_mode {

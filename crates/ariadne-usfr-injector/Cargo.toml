@@ -5,12 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 ariadne-usfr-rpc = { path = "../ariadne-usfr-rpc" }
 dll-syringe = { version = "0.18.2", features = ["into-x86-from-x64"] }
 thiserror = "2.0.21"
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 tempfile = "3.27.0"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
