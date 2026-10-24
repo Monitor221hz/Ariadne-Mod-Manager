@@ -23,4 +23,4 @@ winfsp-sys = "=0.12.1"
 
 [dev-dependencies]
 tempfile = "3.27.0"
-widestring = "1"
+widestring = "1.2.1"

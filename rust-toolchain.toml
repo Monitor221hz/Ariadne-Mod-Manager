@@ -1,0 +1,5 @@
+# Nightly is required because dll-syringe (used by ariadne-usfr-injector and
+# ariadne-usfr) depends on unstable features (linked_list_cursors,
+# once_cell_try, min_specialization).
+[toolchain]
+channel = "nightly"
