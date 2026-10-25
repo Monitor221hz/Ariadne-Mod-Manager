@@ -8,7 +8,7 @@ repository.workspace = true
 [target.'cfg(windows)'.dependencies]
 ariadne-usfr-rpc = { path = "../ariadne-usfr-rpc" }
 dll-syringe = { version = "0.18.2", features = ["into-x86-from-x64"] }
-thiserror = "2.0.21"
+thiserror.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 tempfile = "3.27.0"

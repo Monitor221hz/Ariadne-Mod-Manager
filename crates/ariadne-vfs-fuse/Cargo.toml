@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 ariadne-vfs.workspace = true
-camino = "1.2.6"
+camino.workspace = true
 parking_lot = "0.12.5"
 log = "0.4.34"
 hashbrown = "0.17.1"
