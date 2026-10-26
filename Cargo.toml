@@ -1,6 +1,22 @@
 [workspace]
 resolver = "3"
-members = ["crates/ariadne-bethesda", "crates/ariadne-cli","crates/ariadne-core", "crates/ariadne-downloads", "crates/ariadne-games", "crates/ariadne-gui", "crates/ariadne-nexus", "crates/ariadne-protocol", "crates/ariadne-security", "crates/ariadne-usfr", "crates/ariadne-usfr-injector", "crates/ariadne-usfr-rpc", "crates/ariadne-vfs", "crates/ariadne-vfs-fuse", "crates/ariadne-vfs-winfsp"]
+members = [
+    "crates/ariadne-bethesda",
+    "crates/ariadne-cli",
+    "crates/ariadne-core",
+    "crates/ariadne-downloads",
+    "crates/ariadne-games",
+    "crates/ariadne-gui",
+    "crates/ariadne-nexus",
+    "crates/ariadne-protocol",
+    "crates/ariadne-security",
+    "crates/ariadne-usfr",
+    "crates/ariadne-usfr-injector",
+    "crates/ariadne-usfr-rpc",
+    "crates/ariadne-vfs",
+    "crates/ariadne-vfs-fuse",
+    "crates/ariadne-vfs-winfsp",
+]
 
 [workspace.package]
 edition = "2024"
@@ -15,7 +31,13 @@ ariadne-vfs = { path = "crates/ariadne-vfs" }
 tokio = { version = "1.54.1", features = ["sync", "rt"] }
 tokio-util = "0.7.20"
 interprocess = { version = "2.4.7", features = ["tokio"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "charset", "http2", "system-proxy"] } # 0.13 to match fast-down; rustls supplies TLS to fast-down via feature unification
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "stream",
+    "charset",
+    "http2",
+    "system-proxy",
+] } # 0.13 to match fast-down; rustls supplies TLS to fast-down via feature unification
 fast-down = { version = "7.0.0", features = ["fast-puller", "file"] }
 thiserror = "2.0.21"
 camino = "1.2.6"
@@ -23,3 +45,4 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 url = "2.5.8"
 uuid = { version = "1.29.0", features = ["v4"] }
+chrono = { version = "0.4.45", features = ["serde"] }

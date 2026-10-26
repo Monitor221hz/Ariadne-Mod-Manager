@@ -83,6 +83,7 @@ impl DownloadManager {
             started: SystemTime::now(),
             finished: None,
             status: Running,
+            error: None,
         };
         let _ = progress.send(download.progress());
         if let Some(dir) = download.request.dest.parent()
@@ -161,8 +162,10 @@ impl DownloadManager {
                 }
             }
             SessionOutcome::Cancelled => Status::Cancelled,
-            // dropped here bc Download has no error field yet, todo
-            SessionOutcome::Failed(_) => Status::Failed,
+            SessionOutcome::Failed(e) => {
+                download.error = Some(e);
+                Status::Failed
+            }
         };
         download.finished = Some(SystemTime::now());
         let _ = progress.send(download.progress());
@@ -215,7 +218,7 @@ where
 
     loop {
         tokio::select! {
-            _ = cancel.cancelled() => { result.abort(); },
+            _ = cancel.cancelled() => { result.abort(); break; },
             event = result.recv() => match event {
                 Err(_) => { break; },
                 Ok(Event::PushProgress(range)) => {

@@ -13,7 +13,7 @@ pub enum HashAlgorithm {
     Sha256,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub struct JobId(Uuid);
 
 impl JobId {
@@ -41,7 +41,7 @@ impl Checksum {
             func,
         })
     }
-    pub fn digest(&self) -> Box<dyn DynDigest> {
+    pub fn digest(&self) -> Box<dyn DynDigest + Send> {
         match self.func {
             HashAlgorithm::Md5 => Box::new(Md5::new()),
             HashAlgorithm::Sha256 => Box::new(Sha256::new()),
@@ -107,6 +107,18 @@ pub struct DownloadProgress {
     pub status: Status,
 }
 
+impl DownloadProgress {
+    pub fn new(id: JobId) -> Self {
+        DownloadProgress {
+            id,
+            received_bytes: 0,
+            total_bytes: 0,
+            bps: 0.0,
+            status: Status::Queued,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Download {
     pub request: DownloadRequest,
@@ -116,6 +128,7 @@ pub struct Download {
     pub started: SystemTime,
     pub finished: Option<SystemTime>,
     pub status: Status,
+    pub error: Option<String>,
 }
 
 impl Download {
@@ -128,6 +141,7 @@ impl Download {
             started: SystemTime::now(),
             finished: None,
             status: Status::Queued,
+            error: None,
         }
     }
 
