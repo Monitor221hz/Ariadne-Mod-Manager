@@ -71,6 +71,7 @@ dependencies = [
  "hex",
  "md-5",
  "mockito",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",

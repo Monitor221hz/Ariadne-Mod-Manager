@@ -1,9 +1,11 @@
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use camino::Utf8Path;
 use fast_down::{
-    Event, FileId, Merge, ProgressEntry, Proxy, Total,
+    Event, Merge, ProgressEntry, Proxy, Total,
     fast_puller::{FastDownPuller, FastDownPullerOptions},
+    http::Prefetch,
     multi::{DownloadOptions, download_multi},
 };
 use reqwest::{Client, header::HeaderMap};
@@ -65,7 +67,14 @@ impl DownloadManager {
         cancel: CancellationToken,
         progress: &watch::Sender<DownloadProgress>,
     ) -> Download {
-        let total = self.fetch_total_size(&request.source).await.unwrap_or(0);
+        // workers reuse first response
+        let Ok((url_info, resp)) = self.client.prefetch(request.source.clone()).await else {
+            let mut download = Download::new(request);
+            download.status = Status::Failed;
+            download.finished = Some(SystemTime::now());
+            return download;
+        };
+        let total = url_info.size;
         let mut download = Download {
             request,
             received_bytes: 0,
@@ -97,20 +106,15 @@ impl DownloadManager {
             accept_invalid_certs: false,
             accept_invalid_hostnames: false,
             cookie_store: false,
-            file_id: FileId::default(),
-            resp: None,
+            file_id: url_info.file_id,
+            resp: Some(Arc::new(parking_lot::Mutex::new(Some(resp)))),
             available_ips: Vec::new().into(),
             max_redirects: 10,
         }) else {
             download.status = Status::Failed;
             return download;
         };
-        let session = if total == 0 {
-            SessionOptions::Single(fast_down::single::DownloadOptions {
-                retry_gap: self.options.retry_gap,
-                push_queue_cap: self.options.push_queue_cap,
-            })
-        } else {
+        let session = if url_info.fast_download {
             SessionOptions::Multi(DownloadOptions {
                 download_chunks: std::iter::once(0..total),
                 concurrent: self.options.concurrent,
@@ -119,6 +123,11 @@ impl DownloadManager {
                 push_queue_cap: self.options.push_queue_cap,
                 min_chunk_size: self.options.min_chunk_size,
                 max_speculative: self.options.max_speculative,
+            })
+        } else {
+            SessionOptions::Single(fast_down::single::DownloadOptions {
+                retry_gap: self.options.retry_gap,
+                push_queue_cap: self.options.push_queue_cap,
             })
         };
         download.status = match run_session(
@@ -152,10 +161,8 @@ impl DownloadManager {
                 }
             }
             SessionOutcome::Cancelled => Status::Cancelled,
-            SessionOutcome::Failed(msg) => {
-                dbg!(msg);
-                Status::Failed
-            }
+            // dropped here bc Download has no error field yet, todo
+            SessionOutcome::Failed(_) => Status::Failed,
         };
         download.finished = Some(SystemTime::now());
         let _ = progress.send(download.progress());
@@ -164,18 +171,6 @@ impl DownloadManager {
             return download;
         }
         download
-    }
-
-    async fn fetch_total_size(&self, url: &reqwest::Url) -> Option<u64> {
-        let response = self.client.head(url.clone()).send().await.ok()?;
-        // parse directly cuz reqwest's `content_length()` reads the body's size hint and HEAD'sbody is 0
-        response
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)?
-            .to_str()
-            .ok()?
-            .parse()
-            .ok()
     }
 }
 
@@ -438,18 +433,14 @@ mod tests {
 
         let mut server = mockito::Server::new_async().await;
 
-        let _head = server
-            .mock("HEAD", "/archive.bin")
-            .with_status(200)
-            .with_header("content-length", &(body.len().to_string()))
-            .create_async()
-            .await;
-        // (206) like a real CDN.
+        // 206 like a real CDN
+        let content_range = format!("bytes 0-0/{}", body.len());
         let mock_body = body.clone();
         let _get = server
             .mock("GET", "/archive.bin")
             .with_status(206)
             .with_header("Accept-Ranges", "bytes")
+            .with_header("Content-Range", &content_range)
             .with_body_from_request(move |request| {
                 if !request.has_header("Range") {
                     return mock_body.clone();
@@ -484,7 +475,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn download_with_unknown_size_falls_back_to_single_stream() {
+    async fn download_without_range_support_falls_back_to_single_stream() {
         let body: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
 
         let mut server = mockito::Server::new_async().await;
