@@ -18,6 +18,12 @@ pub struct NxmModLink {
     pub uid: i64,
 }
 
+impl NxmModLink {
+    pub fn key_encoded(&self) -> String {
+        utf8_percent_encode(&self.key, ESCAPE_DATA_STRING).to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NxmCollectionLink {
     pub game_domain: Box<str>,
