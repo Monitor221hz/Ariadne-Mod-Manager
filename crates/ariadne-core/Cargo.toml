@@ -6,3 +6,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tokio = { workspace = true, features = ["io-util", "time", "fs"] }
+tokio-util = { workspace = true, features = ["codec"] }
+interprocess.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+camino.workspace = true
+bytes = "1.12.1"
+futures-util = { version = "0.3.31", features = ["sink"] }
+# sysinfo = "0.39.6"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tempfile = "3.27.0"

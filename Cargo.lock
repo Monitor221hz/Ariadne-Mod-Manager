@@ -68,6 +68,18 @@ version = "0.1.0"
 [[package]]
 name = "ariadne-core"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "camino",
+ "futures-util",
+ "interprocess",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "ariadne-downloads"

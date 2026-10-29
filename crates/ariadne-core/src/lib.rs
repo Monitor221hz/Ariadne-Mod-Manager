@@ -1,14 +1,13 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+pub mod claim;
+pub mod client;
+pub mod command;
+pub mod driver;
+pub mod event;
+pub mod manager;
+pub mod server;
+pub mod wire;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use command::Command;
+pub use driver::{Conduit, Driver, DriverError};
+pub use event::{Event, PROTOCOL_VERSION, Snapshot};
+pub use manager::ModManager;
