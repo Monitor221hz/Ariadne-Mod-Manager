@@ -83,10 +83,10 @@ where
     while let Ok(Some(message)) = wire::recv(&mut conn).await {
         match message {
             ClientMessage::Execute(cmd) => {
-                let Ok(events) = client.execute(cmd).await else {
+                let Ok(receipt) = client.execute(cmd).await else {
                     return;
                 };
-                let _ = wire::send(&mut conn, &ServerMessage::Ack { events }).await;
+                let _ = wire::send(&mut conn, &ServerMessage::Ack { receipt }).await;
                 return;
             }
             ClientMessage::Subscribe => {
@@ -132,7 +132,6 @@ async fn serve_events<S>(
 mod tests {
     use super::*;
     use crate::client::Client;
-    use crate::event::Event;
     use tempfile::tempdir;
     use tokio::task::JoinHandle;
 
@@ -169,15 +168,15 @@ mod tests {
         let server = TestServer::start("ping").await;
         let client = Client::new(&server.scope);
 
-        let events = client.execute(Command::Ping).await.unwrap();
-        assert_eq!(events, vec![Event::Pong]);
+        let receipt = client.execute(Command::Ping).await.unwrap();
+        assert_eq!(receipt, crate::command::Outcome::Pong);
 
         client.execute(Command::Shutdown).await.unwrap();
         server.join.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn subscriber_receives_events_from_other_clients() {
+    async fn subscriber_gets_snapshot_and_no_pong_noise() {
         let server = TestServer::start("subscribe").await;
         let client = Client::new(&server.scope);
 
@@ -187,7 +186,8 @@ mod tests {
         let other = Client::new(&server.scope);
         other.execute(Command::Ping).await.unwrap();
 
-        assert_eq!(events.recv().await.unwrap(), Event::Pong);
+        let grace = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(grace, events.recv()).await.is_err());
 
         other.execute(Command::Shutdown).await.unwrap();
         server.join.await.unwrap().unwrap();
@@ -218,8 +218,8 @@ mod tests {
 
         first.join.await.unwrap().unwrap();
 
-        let events = client.execute(Command::Ping).await.unwrap();
-        assert_eq!(events, vec![Event::Pong]);
+        let receipt = client.execute(Command::Ping).await.unwrap();
+        assert_eq!(receipt, crate::command::Outcome::Pong);
 
         client.execute(Command::Shutdown).await.unwrap();
         second_join.await.unwrap().unwrap();

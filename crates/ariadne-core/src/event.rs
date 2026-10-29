@@ -4,7 +4,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
-    Pong,
     // remember that subscribers rebind on snapshots!
     Snapshot(Snapshot),
     ModList(ModListEvent),

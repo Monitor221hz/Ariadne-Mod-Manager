@@ -5,7 +5,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-use crate::command::Command;
+use crate::command::{Command, Outcome};
 use crate::event::{Event, Snapshot};
 
 #[derive(Debug, Error)]
@@ -41,7 +41,7 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ServerMessage {
     HelloAck { server_version: u32, accepted: bool },
-    Ack { events: Vec<Event> },
+    Ack { receipt: Outcome },
     Snapshot(Snapshot),
     Event(Event),
 }
@@ -146,11 +146,17 @@ mod tests {
         let got: ClientMessage = recv(&mut b).await.unwrap().unwrap();
         assert_eq!(got, ClientMessage::Execute(Command::Ping));
 
-        send(&mut b, &ServerMessage::Event(Event::Pong))
-            .await
-            .unwrap();
+        send(
+            &mut b,
+            &ServerMessage::Event(Event::Snapshot(Snapshot::default())),
+        )
+        .await
+        .unwrap();
         let got: ServerMessage = recv(&mut a).await.unwrap().unwrap();
-        assert_eq!(got, ServerMessage::Event(Event::Pong));
+        assert_eq!(
+            got,
+            ServerMessage::Event(Event::Snapshot(Snapshot::default()))
+        );
     }
 
     #[tokio::test]

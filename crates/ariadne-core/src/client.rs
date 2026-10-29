@@ -5,7 +5,7 @@ use thiserror::Error;
 use tokio::time;
 
 use crate::claim::endpoint_name;
-use crate::command::Command;
+use crate::command::{Command, Outcome};
 use crate::event::{Event, PROTOCOL_VERSION, Snapshot};
 use crate::wire::{self, ClientMessage, Connection, ServerMessage, WireError};
 
@@ -52,16 +52,16 @@ impl Client {
         Ok(framed)
     }
 
-    pub async fn execute(&self, command: Command) -> Result<Vec<Event>, ClientError> {
+    pub async fn execute(&self, command: Command) -> Result<Outcome, ClientError> {
         let mut conn = self.connect().await?;
         wire::send(&mut conn, &ClientMessage::Execute(command)).await?;
         let response: ServerMessage = wire::recv(&mut conn)
             .await?
             .ok_or(ClientError::ServerGone)?;
-        let ServerMessage::Ack { events } = response else {
+        let ServerMessage::Ack { receipt } = response else {
             return Err(WireError::Unexpected("Ack").into());
         };
-        Ok(events)
+        Ok(receipt)
     }
 
     pub async fn subscribe(&self) -> Result<(Snapshot, EventStream), ClientError> {

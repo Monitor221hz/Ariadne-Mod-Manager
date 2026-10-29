@@ -4,7 +4,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::command::Command;
+use crate::command::{Command, Outcome};
 use crate::event::{Event, Snapshot};
 use crate::manager::ModManager;
 
@@ -20,7 +20,7 @@ pub enum DriverError {
 enum DriverRequest {
     Execute {
         command: Command,
-        reply: oneshot::Sender<Vec<Event>>,
+        reply: oneshot::Sender<Outcome>,
     },
     Snapshot {
         reply: oneshot::Sender<Snapshot>,
@@ -36,8 +36,8 @@ pub struct Conduit {
 }
 
 impl Conduit {
-    pub async fn execute(&self, command: Command) -> Result<Vec<Event>, DriverError> {
-        let (tx, rx) = oneshot::channel::<Vec<Event>>();
+    pub async fn execute(&self, command: Command) -> Result<Outcome, DriverError> {
+        let (tx, rx) = oneshot::channel::<Outcome>();
         self.requests
             .send(DriverRequest::Execute { command, reply: tx })
             .await
@@ -95,7 +95,7 @@ impl Driver {
         self.conduit.clone()
     }
 
-    pub async fn execute(&self, command: Command) -> Result<Vec<Event>, DriverError> {
+    pub async fn execute(&self, command: Command) -> Result<Outcome, DriverError> {
         self.conduit.execute(command).await
     }
 
@@ -126,11 +126,11 @@ async fn run_loop(
         match request {
             DriverRequest::Execute { command, reply } => {
                 let is_shutdown = matches!(command, Command::Shutdown);
-                let produced = core.execute(command).await;
+                let (receipt, produced) = core.execute(command).await;
                 for event in produced.iter() {
                     let _ = events.send(event.clone());
                 }
-                let _ = reply.send(produced);
+                let _ = reply.send(receipt);
                 if is_shutdown {
                     break;
                 }
@@ -150,37 +150,36 @@ mod tests {
     use tokio::runtime::Handle;
 
     #[tokio::test]
-    async fn execute_ping_returns_pong() {
+    async fn execute_ping_returns_pong_receipt() {
         let handle = Driver::spawn(&Handle::current());
-        let events = handle.execute(Command::Ping).await.unwrap();
-        assert_eq!(events, vec![Event::Pong]);
+        let receipt = handle.execute(Command::Ping).await.unwrap();
+        assert_eq!(receipt, Outcome::Pong);
         handle.execute(Command::Shutdown).await.unwrap();
         handle.join().await;
     }
 
     #[tokio::test]
-    async fn broadcast_reaches_all_subscribers() {
+    async fn ping_emits_no_broadcast() {
         let handle = Driver::spawn(&Handle::current());
         let mut a = handle.events();
         let mut b = handle.events();
 
         handle.execute(Command::Ping).await.unwrap();
 
-        assert_eq!(a.recv().await.unwrap(), Event::Pong);
-        assert_eq!(b.recv().await.unwrap(), Event::Pong);
+        let grace = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(grace, a.recv()).await.is_err());
+        assert!(tokio::time::timeout(grace, b.recv()).await.is_err());
         handle.execute(Command::Shutdown).await.unwrap();
         handle.join().await;
     }
 
     #[tokio::test]
-    async fn subscribe_returns_snapshot_then_live_events() {
+    async fn subscribe_returns_snapshot() {
         let handle = Driver::spawn(&Handle::current());
 
-        let (snapshot, mut events) = handle.subscribe().await.unwrap();
+        let (snapshot, _events) = handle.subscribe().await.unwrap();
         assert_eq!(snapshot, Snapshot::default());
 
-        handle.execute(Command::Ping).await.unwrap();
-        assert_eq!(events.recv().await.unwrap(), Event::Pong);
         handle.execute(Command::Shutdown).await.unwrap();
         handle.join().await;
     }
@@ -208,14 +207,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_clone_shares_the_same_driver() {
+    async fn conduit_clone_shares_the_same_driver() {
         let handle = Driver::spawn(&Handle::current());
-        let client = handle.conduit();
-        let mut events = client.events();
+        let conduit = handle.conduit();
+        let mut events = conduit.events();
 
-        let produced = client.execute(Command::Ping).await.unwrap();
-        assert_eq!(produced, vec![Event::Pong]);
-        assert_eq!(events.recv().await.unwrap(), Event::Pong);
+        let receipt = conduit.execute(Command::Ping).await.unwrap();
+        assert_eq!(receipt, Outcome::Pong);
+
+        let grace = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(grace, events.recv()).await.is_err());
 
         handle.execute(Command::Shutdown).await.unwrap();
         handle.join().await;

@@ -12,3 +12,14 @@ pub enum Command {
     // job-spawning ResolveNxm, InstallArchive, ...
     // deployment  Deploy, PreviewDeployment, SetMountActive, ...
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Outcome {
+    Pong,
+    Accepted,
+    Undone,
+    NothingToUndo,
+    Redone,
+    NothingToRedo,
+    Failed(String),
+}
