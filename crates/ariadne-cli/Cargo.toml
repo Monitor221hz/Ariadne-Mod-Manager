@@ -5,9 +5,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[[bin]]
+name = "ariadne"
+path = "src/main.rs"
+
 [dependencies]
 ariadne-core.workspace = true
 camino.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util.workspace = true
 clap = { version = "4.6.7", features = ["derive"] }

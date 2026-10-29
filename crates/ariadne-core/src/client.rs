@@ -10,6 +10,8 @@ use crate::event::{Event, PROTOCOL_VERSION, Snapshot};
 use crate::wire::{self, ClientMessage, Connection, ServerMessage, WireError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(10);
+const SPAWN_RETRY: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -21,6 +23,8 @@ pub enum ClientError {
     ServerGone,
     #[error("namespace too long")]
     NamespaceTooLong,
+    #[error("no server answered after spawning the daemon")]
+    DaemonUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +68,51 @@ impl Client {
         Ok(outcome)
     }
 
+    pub async fn connect_or_spawn(
+        &self,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Connection<LocalSocketStream>, ClientError> {
+        match self.connect().await {
+            Ok(conn) => Ok(conn),
+            Err(_) => {
+                spawn().map_err(|io| ClientError::Wire(WireError::Io(io)))?;
+                let deadline = time::Instant::now() + SPAWN_TIMEOUT;
+                loop {
+                    match self.connect().await {
+                        Ok(conn) => return Ok(conn),
+                        Err(_) if time::Instant::now() < deadline => {
+                            time::sleep(SPAWN_RETRY).await;
+                        }
+                        Err(_) => return Err(ClientError::DaemonUnavailable),
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn execute_or_spawn(
+        &self,
+        command: Command,
+        spawn: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Outcome, ClientError> {
+        match self.execute(command.clone()).await {
+            Ok(receipt) => Ok(receipt),
+            Err(_) => {
+                spawn().map_err(|io| ClientError::Wire(WireError::Io(io)))?;
+                let deadline = time::Instant::now() + SPAWN_TIMEOUT;
+                loop {
+                    match self.execute(command.clone()).await {
+                        Ok(receipt) => return Ok(receipt),
+                        Err(_) if time::Instant::now() < deadline => {
+                            time::sleep(SPAWN_RETRY).await;
+                        }
+                        Err(_) => return Err(ClientError::DaemonUnavailable),
+                    }
+                }
+            }
+        }
+    }
+
     pub async fn subscribe(&self) -> Result<(Snapshot, EventStream), ClientError> {
         let mut conn = self.connect().await?;
         wire::send(&mut conn, &ClientMessage::Subscribe).await?;
@@ -97,5 +146,39 @@ impl EventStream {
             return Err(ClientError::Wire(WireError::Unexpected("Event")));
         };
         Ok(event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::serve;
+    use camino::Utf8Path;
+    use tempfile::tempdir;
+    use tokio::runtime::Handle;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_or_spawn_starts_daemon_when_absent() {
+        let scope = format!("client-spawn-{}", std::process::id());
+        let dir = tempdir().unwrap();
+        let state_dir = Utf8Path::from_path(dir.path()).unwrap().to_owned();
+        let client = Client::new(&scope);
+        let handle = Handle::current();
+
+        let receipt = client
+            .execute_or_spawn(Command::Ping, {
+                let scope = scope.clone();
+                let state_dir = state_dir.clone();
+                let handle = handle.clone();
+                move || {
+                    tokio::spawn(async move { serve(&handle, &scope, &state_dir).await });
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(receipt, Outcome::Pong);
+        client.execute(Command::Shutdown).await.unwrap();
     }
 }

@@ -128,6 +128,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "camino",
+ "directories",
  "futures-util",
  "interprocess",
  "serde",
@@ -136,6 +137,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "whoami",
 ]
 
 [[package]]

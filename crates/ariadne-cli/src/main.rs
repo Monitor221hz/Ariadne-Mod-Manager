@@ -1,3 +1,39 @@
-pub mod parse;
+mod parse;
+mod spawn;
 
-fn main() {}
+use ariadne_core::{Client, Command, default_scope, default_state_dir};
+use clap::Parser;
+use parse::{Cli, Commands};
+use tokio::runtime::Handle;
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let scope = default_scope();
+    let state_dir = default_state_dir()?;
+
+    match cli.command {
+        Commands::Daemon => {
+            ariadne_core::server::serve(&Handle::current(), &scope, &state_dir).await?;
+        }
+        Commands::Ping => run(Command::Ping, &scope, &state_dir).await?,
+        Commands::Shutdown => run(Command::Shutdown, &scope, &state_dir).await?,
+        Commands::Undo => run(Command::Undo, &scope, &state_dir).await?,
+        Commands::Redo => run(Command::Redo, &scope, &state_dir).await?,
+        Commands::Reconcile => run(Command::Reconcile, &scope, &state_dir).await?,
+    }
+    Ok(())
+}
+
+async fn run(
+    command: Command,
+    scope: &str,
+    state_dir: &camino::Utf8Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let client = Client::new(scope);
+    let receipt = client
+        .execute_or_spawn(command, || spawn::spawn_daemon(state_dir))
+        .await?;
+    println!("{receipt:?}");
+    Ok(())
+}
