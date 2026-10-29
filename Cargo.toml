@@ -27,9 +27,27 @@ repository = "https://github.com/Monitor221hz/Ariadne-Mod-Manager"
 # missing_docs = "warn"
 
 [workspace.dependencies]
+
+ariadne-core = { path = "crates/ariadne-core" }
+ariadne-downloads = { path = "crates/ariadne-downloads" }
+ariadne-games = { path = "crates/ariadne-games" }
+ariadne-nexus = { path = "crates/ariadne-nexus" }
+ariadne-protocol = { path = "crates/ariadne-protocol" }
+ariadne-security = { path = "crates/ariadne-security" }
+ariadne-usfr = { path = "crates/ariadne-usfr" }
+ariadne-usfr-injector = { path = "crates/ariadne-usfr-injector" }
+ariadne-usfr-rpc = { path = "crates/ariadne-usfr-rpc" }
 ariadne-vfs = { path = "crates/ariadne-vfs" }
-tokio = { version = "1.54.1", features = ["sync", "rt"] }
-tokio-util = "0.7.20"
+ariadne-vfs-fuse = { path = "crates/ariadne-vfs-fuse" }
+ariadne-vfs-winfsp = { path = "crates/ariadne-vfs-winfsp" }
+tokio = { version = "1.54.1", features = [
+    "sync",
+    "rt",
+    "io-util",
+    "time",
+    "fs",
+] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
 interprocess = { version = "2.4.7", features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = [
     "rustls",
