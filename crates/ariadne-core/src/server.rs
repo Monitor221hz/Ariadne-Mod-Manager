@@ -83,10 +83,10 @@ where
     while let Ok(Some(message)) = wire::recv(&mut conn).await {
         match message {
             ClientMessage::Execute(cmd) => {
-                let Ok(receipt) = client.execute(cmd).await else {
+                let Ok(outcome) = client.execute(cmd).await else {
                     return;
                 };
-                let _ = wire::send(&mut conn, &ServerMessage::Ack { receipt }).await;
+                let _ = wire::send(&mut conn, &ServerMessage::Ack { outcome }).await;
                 return;
             }
             ClientMessage::Subscribe => {
@@ -168,8 +168,8 @@ mod tests {
         let server = TestServer::start("ping").await;
         let client = Client::new(&server.scope);
 
-        let receipt = client.execute(Command::Ping).await.unwrap();
-        assert_eq!(receipt, crate::command::Outcome::Pong);
+        let outcome = client.execute(Command::Ping).await.unwrap();
+        assert_eq!(outcome, crate::command::Outcome::Pong);
 
         client.execute(Command::Shutdown).await.unwrap();
         server.join.await.unwrap().unwrap();
@@ -218,8 +218,8 @@ mod tests {
 
         first.join.await.unwrap().unwrap();
 
-        let receipt = client.execute(Command::Ping).await.unwrap();
-        assert_eq!(receipt, crate::command::Outcome::Pong);
+        let outcome = client.execute(Command::Ping).await.unwrap();
+        assert_eq!(outcome, crate::command::Outcome::Pong);
 
         client.execute(Command::Shutdown).await.unwrap();
         second_join.await.unwrap().unwrap();

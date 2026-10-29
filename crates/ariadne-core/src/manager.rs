@@ -102,16 +102,16 @@ mod tests {
     #[tokio::test]
     async fn ping_produces_pong_receipt_without_events() {
         let mut core = ModManager::new();
-        let (receipt, events) = core.execute(Command::Ping).await;
-        assert_eq!(receipt, Outcome::Pong);
+        let (outcome, events) = core.execute(Command::Ping).await;
+        assert_eq!(outcome, Outcome::Pong);
         assert_eq!(events, vec![]);
     }
 
     #[tokio::test]
     async fn shutdown_produces_no_events() {
         let mut core = ModManager::new();
-        let (receipt, events) = core.execute(Command::Shutdown).await;
-        assert_eq!(receipt, Outcome::Accepted);
+        let (outcome, events) = core.execute(Command::Shutdown).await;
+        assert_eq!(outcome, Outcome::Accepted);
         assert_eq!(events, vec![]);
     }
 
@@ -127,16 +127,16 @@ mod tests {
         core.begin_model_mutation().revision = 1;
         core.begin_model_mutation().revision = 2;
 
-        let (receipt, events) = core.execute(Command::Undo).await;
-        assert_eq!(receipt, Outcome::Undone);
+        let (outcome, events) = core.execute(Command::Undo).await;
+        assert_eq!(outcome, Outcome::Undone);
         assert!(matches!(events.as_slice(), [Event::Snapshot(_), ..]));
         assert_eq!(core.state.revision, 1);
 
         core.execute(Command::Undo).await;
         assert_eq!(core.state.revision, 0);
 
-        let (receipt, events) = core.execute(Command::Undo).await;
-        assert_eq!(receipt, Outcome::NothingToUndo);
+        let (outcome, events) = core.execute(Command::Undo).await;
+        assert_eq!(outcome, Outcome::NothingToUndo);
         assert_eq!(events, vec![]);
         assert_eq!(core.state.revision, 0);
     }
@@ -149,14 +149,14 @@ mod tests {
         core.execute(Command::Undo).await;
         core.execute(Command::Undo).await;
 
-        let (receipt, _) = core.execute(Command::Redo).await;
-        assert_eq!(receipt, Outcome::Redone);
+        let (outcome, _) = core.execute(Command::Redo).await;
+        assert_eq!(outcome, Outcome::Redone);
         assert_eq!(core.state.revision, 1);
         core.execute(Command::Redo).await;
         assert_eq!(core.state.revision, 2);
 
-        let (receipt, events) = core.execute(Command::Redo).await;
-        assert_eq!(receipt, Outcome::NothingToRedo);
+        let (outcome, events) = core.execute(Command::Redo).await;
+        assert_eq!(outcome, Outcome::NothingToRedo);
         assert_eq!(events, vec![]);
     }
 
@@ -167,8 +167,8 @@ mod tests {
         core.execute(Command::Undo).await;
 
         core.begin_model_mutation().revision = 5;
-        let (receipt, _) = core.execute(Command::Redo).await;
-        assert_eq!(receipt, Outcome::NothingToRedo);
+        let (outcome, _) = core.execute(Command::Redo).await;
+        assert_eq!(outcome, Outcome::NothingToRedo);
     }
 
     #[tokio::test]
@@ -188,8 +188,8 @@ mod tests {
     async fn explicit_reconcile_is_a_no_op_when_world_agrees() {
         let mut core = ModManager::new();
 
-        let (receipt, events) = core.execute(Command::Reconcile).await;
-        assert_eq!(receipt, Outcome::Accepted);
+        let (outcome, events) = core.execute(Command::Reconcile).await;
+        assert_eq!(outcome, Outcome::Accepted);
         assert_eq!(events, vec![]);
     }
 }

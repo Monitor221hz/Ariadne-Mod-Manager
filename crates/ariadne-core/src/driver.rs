@@ -126,11 +126,11 @@ async fn run_loop(
         match request {
             DriverRequest::Execute { command, reply } => {
                 let is_shutdown = matches!(command, Command::Shutdown);
-                let (receipt, produced) = core.execute(command).await;
+                let (outcome, produced) = core.execute(command).await;
                 for event in produced.iter() {
                     let _ = events.send(event.clone());
                 }
-                let _ = reply.send(receipt);
+                let _ = reply.send(outcome);
                 if is_shutdown {
                     break;
                 }
@@ -152,8 +152,8 @@ mod tests {
     #[tokio::test]
     async fn execute_ping_returns_pong_receipt() {
         let handle = Driver::spawn(&Handle::current());
-        let receipt = handle.execute(Command::Ping).await.unwrap();
-        assert_eq!(receipt, Outcome::Pong);
+        let outcome = handle.execute(Command::Ping).await.unwrap();
+        assert_eq!(outcome, Outcome::Pong);
         handle.execute(Command::Shutdown).await.unwrap();
         handle.join().await;
     }
@@ -212,8 +212,8 @@ mod tests {
         let conduit = handle.conduit();
         let mut events = conduit.events();
 
-        let receipt = conduit.execute(Command::Ping).await.unwrap();
-        assert_eq!(receipt, Outcome::Pong);
+        let outcome = conduit.execute(Command::Ping).await.unwrap();
+        assert_eq!(outcome, Outcome::Pong);
 
         let grace = std::time::Duration::from_millis(50);
         assert!(tokio::time::timeout(grace, events.recv()).await.is_err());

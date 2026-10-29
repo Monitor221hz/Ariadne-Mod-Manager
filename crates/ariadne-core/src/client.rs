@@ -58,10 +58,10 @@ impl Client {
         let response: ServerMessage = wire::recv(&mut conn)
             .await?
             .ok_or(ClientError::ServerGone)?;
-        let ServerMessage::Ack { receipt } = response else {
+        let ServerMessage::Ack { outcome } = response else {
             return Err(WireError::Unexpected("Ack").into());
         };
-        Ok(receipt)
+        Ok(outcome)
     }
 
     pub async fn subscribe(&self) -> Result<(Snapshot, EventStream), ClientError> {

@@ -41,7 +41,7 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ServerMessage {
     HelloAck { server_version: u32, accepted: bool },
-    Ack { receipt: Outcome },
+    Ack { outcome: Outcome },
     Snapshot(Snapshot),
     Event(Event),
 }
