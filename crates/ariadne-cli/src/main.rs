@@ -1,4 +1,5 @@
 mod login;
+pub mod nxm;
 mod parse;
 mod spawn;
 
@@ -7,7 +8,10 @@ use clap::Parser;
 use parse::{Cli, Commands};
 use tokio::runtime::Handle;
 
-use crate::parse::NexusCommands::Login;
+use crate::{
+    nxm::nxm_report,
+    parse::NexusCommands::{self},
+};
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -27,8 +31,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Nexus {
             command: nexus_command,
         } => match nexus_command {
-            Login => login::nexus_login(&scope, &state_dir).await?,
+            NexusCommands::Login { handle } => {
+                login::nexus_login(&scope, &state_dir).await?;
+                if handle {
+                    run(Command::RegisterNxm, &scope, &state_dir).await?
+                }
+            }
+            NexusCommands::Handle => {
+                run(Command::RegisterNxm, &scope, &state_dir).await?;
+                nxm_report(&scope, &state_dir).await?
+            }
+            NexusCommands::Unhandle => {
+                run(Command::UnregisterNxm, &scope, &state_dir).await?;
+                nxm_report(&scope, &state_dir).await?
+            }
         },
+        Commands::Download { resource } => {}
     }
     Ok(())
 }

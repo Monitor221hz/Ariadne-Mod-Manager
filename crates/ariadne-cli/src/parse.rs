@@ -15,6 +15,9 @@ pub enum Commands {
         command: NexusCommands,
     },
     Ping,
+    Download {
+        resource: String,
+    },
     Shutdown,
     Undo,
     Redo,
@@ -23,8 +26,12 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum NexusCommands {
-    Login,
-    // Account,
+    Login {
+        #[arg(short, long)]
+        handle: bool,
+    },
+    Handle,
+    Unhandle, // Account,
 }
 
 #[cfg(test)]

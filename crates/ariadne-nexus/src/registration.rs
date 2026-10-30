@@ -1,5 +1,5 @@
-use std::io;
 use std::process::Command;
+use std::{env, io};
 
 use camino::Utf8PathBuf;
 use freedesktop_desktop_entry::{DesktopEntry, GenericEntry};
@@ -34,7 +34,7 @@ impl NxmRegistrationOptions {
     }
 
     pub fn exec_line(&self) -> String {
-        format!("\"{}\" --nxm %u", self.executable_path)
+        format!("\"{}\" download --nxm %u", self.executable_path)
     }
 }
 
@@ -45,7 +45,18 @@ pub struct NxmRegistration {
 }
 
 impl NxmRegistration {
-    pub fn new(options: NxmRegistrationOptions) -> Self {
+    pub fn new() -> io::Result<NxmRegistration> {
+        let exe_path = env::current_exe()
+            .and_then(|p| Utf8PathBuf::try_from(p).map_err(|e| std::io::Error::other(e)))?;
+        let options = NxmRegistrationOptions {
+            application_name: "Ariadne".into(),
+            application_description: "Linux and Windows mod manager for various PC games.".into(),
+            executable_path: exe_path,
+        };
+        Ok(NxmRegistration::with_options(options))
+    }
+
+    pub fn with_options(options: NxmRegistrationOptions) -> Self {
         Self {
             options,
             data_dir: None,

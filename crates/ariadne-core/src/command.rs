@@ -10,6 +10,9 @@ pub enum Command {
 
     Reconcile,
     NexusLogin,
+    RegisterNxm,
+    UnregisterNxm,
+    DiagNxm,
     // modlist Enable, Disable, Reorder, AssignGroup,
     // job-spawning ResolveNxm, InstallArchive, ...
     // deployment  Deploy, PreviewDeployment, SetMountActive, ...
@@ -25,4 +28,5 @@ pub enum Outcome {
     NothingToRedo,
     Failed(String),
     LoginPending(Url),
+    Report(String),
 }

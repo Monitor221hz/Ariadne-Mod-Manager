@@ -1,8 +1,11 @@
 // owns all state, mutates only through execute!
 
 use std::collections::VecDeque;
+use std::env;
 
 use ariadne_nexus::NexusError;
+use ariadne_nexus::registration::{NxmRegistration, NxmRegistrationOptions};
+use camino::Utf8PathBuf;
 
 use crate::command::{Command, Outcome};
 use crate::event::{AccountSnapshot, Event, Snapshot};
@@ -47,7 +50,6 @@ impl ModManager {
             tasks: report_tx,
         }
     }
-
     pub async fn execute(&mut self, command: Command) -> (Outcome, Vec<Event>) {
         match command {
             Command::Ping => (Outcome::Pong, vec![]),
@@ -60,6 +62,34 @@ impl ModManager {
                 self.begin_model_mutation();
                 let url = self.login.nexus.begin(self.tasks.clone());
                 (Outcome::LoginPending(url), vec![])
+            }
+            Command::RegisterNxm => {
+                let Ok(reg) = NxmRegistration::new() else {
+                    return (Outcome::Failed("Could not register.".into()), vec![]);
+                };
+                let outcome = reg
+                    .register()
+                    .map_or_else(|d| Outcome::Failed(d.to_string()), |_| Outcome::Accepted);
+                (outcome, vec![])
+            }
+            Command::UnregisterNxm => {
+                let Ok(reg) = NxmRegistration::new() else {
+                    return (Outcome::Failed("Could not unregister.".into()), vec![]);
+                };
+                let outcome = reg
+                    .unregister()
+                    .map_or_else(|d| Outcome::Failed(d.to_string()), |_| Outcome::Accepted);
+                (outcome, vec![])
+            }
+            Command::DiagNxm => {
+                let Ok(reg) = NxmRegistration::new() else {
+                    return (
+                        Outcome::Failed("Could not find registration.".into()),
+                        vec![],
+                    );
+                };
+                let outcome = Outcome::Report(reg.diagnostic_report());
+                (outcome, vec![])
             } //   let state = self.begin_model_mutation();
               //   ...mutate state stuff...
               //   vec![...fine-grained events...]
