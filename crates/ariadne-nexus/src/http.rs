@@ -10,7 +10,7 @@ use crate::NexusError;
 
 pub(crate) const API_BASE: &str = "https://api.nexusmods.com/v1/";
 
-const APP_SLUG: &str = "monitor221hz-ariadne";
+pub const NEXUS_APP_SLUG: &str = "monitor221hz-ariadne";
 
 static API_BASE_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -34,7 +34,7 @@ pub(crate) fn authed_get(client: &Client, url: Url, api_key: &SecretString) -> R
     client
         .get(url)
         .header("apikey", api_key.expose_secret())
-        .header("Application-Name", APP_SLUG)
+        .header("Application-Name", NEXUS_APP_SLUG)
         .header("Application-Version", env!("CARGO_PKG_VERSION"))
 }
 
@@ -49,15 +49,25 @@ pub fn success_else_err(status: StatusCode) -> Result<(), NexusError> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct NexusHttp {
     client: Client,
     limiter: Arc<governor::DefaultDirectRateLimiter>,
     limits: RateLimits,
 }
 
+impl Default for NexusHttp {
+    fn default() -> Self {
+        NexusHttp::new()
+    }
+}
+
 impl NexusHttp {
-    pub fn new(client: Client) -> Self {
+    pub fn new() -> Self {
+        NexusHttp::with_client(Client::new())
+    }
+
+    pub fn with_client(client: Client) -> Self {
         Self {
             client,
             limiter: RateLimiter::direct(

@@ -125,7 +125,7 @@ mod tests {
         let _guard = BASE_TEST_LOCK.lock();
         let server = server_with_links(LINKS_BODY).await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let resolver = DownloadResolver::new(NexusHttp::new(Client::new()));
+        let resolver = DownloadResolver::new(NexusHttp::with_client(Client::new()));
 
         let link = resolver
             .resolve(
@@ -150,7 +150,7 @@ mod tests {
         let _guard = BASE_TEST_LOCK.lock();
         let server = server_with_links(LINKS_BODY).await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let resolver = DownloadResolver::new(NexusHttp::new(Client::new()));
+        let resolver = DownloadResolver::new(NexusHttp::with_client(Client::new()));
 
         let link = resolver
             .resolve(
@@ -171,7 +171,7 @@ mod tests {
         let _guard = BASE_TEST_LOCK.lock();
         let server = server_with_links(LINKS_BODY).await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let resolver = DownloadResolver::new(NexusHttp::new(Client::new()));
+        let resolver = DownloadResolver::new(NexusHttp::with_client(Client::new()));
 
         let result = resolver
             .resolve(
@@ -191,7 +191,7 @@ mod tests {
         let _guard = BASE_TEST_LOCK.lock();
         let server = server_with_links("[]").await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let resolver = DownloadResolver::new(NexusHttp::new(Client::new()));
+        let resolver = DownloadResolver::new(NexusHttp::with_client(Client::new()));
 
         let result = resolver
             .resolve(&test_link(), &SecretString::from("fake-key"), false, None)
@@ -212,7 +212,7 @@ mod tests {
             .create_async()
             .await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let resolver = DownloadResolver::new(NexusHttp::new(Client::new()));
+        let resolver = DownloadResolver::new(NexusHttp::with_client(Client::new()));
 
         let result = resolver
             .resolve(&test_link(), &SecretString::from("fake-key"), false, None)
@@ -237,7 +237,7 @@ mod tests {
             .create_async()
             .await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let resolver = DownloadResolver::new(NexusHttp::new(Client::new()));
+        let resolver = DownloadResolver::new(NexusHttp::with_client(Client::new()));
 
         let _ = resolver
             .resolve(&test_link(), &SecretString::from("fake-key"), false, None)

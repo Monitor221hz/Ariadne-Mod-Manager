@@ -126,17 +126,23 @@ dependencies = [
 name = "ariadne-core"
 version = "0.1.0"
 dependencies = [
+ "ariadne-nexus",
+ "ariadne-security",
  "bytes",
  "camino",
  "directories",
  "futures-util",
  "interprocess",
+ "keyring-core",
+ "secrecy",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
+ "url",
+ "uuid",
  "whoami",
 ]
 

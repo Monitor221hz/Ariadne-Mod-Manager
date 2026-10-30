@@ -94,7 +94,7 @@ mod tests {
             .create_async()
             .await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let client = FileClient::new(NexusHttp::new(Client::new()));
+        let client = FileClient::new(NexusHttp::with_client(Client::new()));
 
         let metadata = client
             .get_file(&test_link(), &SecretString::from("fake-key"))
@@ -125,7 +125,7 @@ mod tests {
             .create_async()
             .await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let client = FileClient::new(NexusHttp::new(Client::new()));
+        let client = FileClient::new(NexusHttp::with_client(Client::new()));
 
         let result = client
             .get_file(&test_link(), &SecretString::from("bad-key"))
@@ -145,7 +145,7 @@ mod tests {
             .create_async()
             .await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let client = FileClient::new(NexusHttp::new(Client::new()));
+        let client = FileClient::new(NexusHttp::with_client(Client::new()));
 
         let result = client
             .get_file(&test_link(), &SecretString::from("fake-key"))
@@ -169,7 +169,7 @@ mod tests {
             .create_async()
             .await;
         set_api_base_override(Some(format!("{}/", server.url())));
-        let client = FileClient::new(NexusHttp::new(Client::new()));
+        let client = FileClient::new(NexusHttp::with_client(Client::new()));
 
         let result = client
             .get_file(&test_link(), &SecretString::from("fake-key"))

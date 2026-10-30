@@ -159,6 +159,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn execute_or_spawn_starts_daemon_when_absent() {
+        crate::testutil::mock_keyring();
         let scope = format!("client-spawn-{}", std::process::id());
         let dir = tempdir().unwrap();
         let state_dir = Utf8Path::from_path(dir.path()).unwrap().to_owned();

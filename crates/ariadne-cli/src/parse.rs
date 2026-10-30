@@ -10,11 +10,21 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     Daemon,
+    Nexus {
+        #[command(subcommand)]
+        command: NexusCommands,
+    },
     Ping,
     Shutdown,
     Undo,
     Redo,
     Reconcile,
+}
+
+#[derive(Subcommand)]
+pub enum NexusCommands {
+    Login,
+    // Account,
 }
 
 #[cfg(test)]

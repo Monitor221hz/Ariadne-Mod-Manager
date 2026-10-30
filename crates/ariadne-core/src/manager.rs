@@ -1,30 +1,43 @@
 // owns all state, mutates only through execute!
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+
+use ariadne_nexus::NexusError;
 
 use crate::command::{Command, Outcome};
-use crate::event::{Event, Snapshot};
+use crate::event::{AccountSnapshot, Event, Snapshot};
+use crate::jobs::{TaskCompletion, TaskSender};
+use crate::login::{LoginManager, NexusLoginState};
 
 const HISTORY_CAP: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Default)]
-struct State {
+pub struct State {
     revision: u64,
+    pub nexus_login: NexusLoginState,
 }
 
 pub struct ModManager {
-    state: Arc<State>,
-    undo: VecDeque<Arc<State>>,
-    redo: VecDeque<Arc<State>>,
+    state: State,
+    undo: VecDeque<State>,
+    redo: VecDeque<State>,
+    login: LoginManager,
+    tasks: TaskSender,
 }
 
 impl ModManager {
-    pub fn new() -> Self {
+    pub fn new(report_tx: TaskSender) -> Self {
+        let mut login = LoginManager::new();
+        let state = State {
+            revision: 0,
+            nexus_login: login.nexus.initial_state(),
+        };
         Self {
-            state: Arc::new(State::default()),
+            state,
             undo: VecDeque::new(),
             redo: VecDeque::new(),
+            login,
+            tasks: report_tx,
         }
     }
 
@@ -36,14 +49,46 @@ impl ModManager {
             Command::Undo => self.undo(),
             Command::Redo => self.redo(),
             Command::Reconcile => (Outcome::Accepted, self.reconcile()),
-            //   let state = self.begin_model_mutation();
-            //   ...mutate state stuff...
-            //   vec![...fine-grained events...]
+            Command::NexusLogin => {
+                self.begin_model_mutation();
+                let url = self.login.nexus.begin(self.tasks.clone());
+                (Outcome::LoginPending(url), vec![])
+            } //   let state = self.begin_model_mutation();
+              //   ...mutate state stuff...
+              //   vec![...fine-grained events...]
+        }
+    }
+
+    pub async fn ensure_validated(&mut self) -> Result<Vec<Event>, NexusError> {
+        let effect = self
+            .login
+            .nexus
+            .ensure_validated(&self.state.nexus_login)
+            .await?;
+        if let Some(state) = effect.state {
+            self.state.nexus_login = state;
+        }
+        Ok(effect.events)
+    }
+
+    pub async fn handle_task_completion(&mut self, completion: TaskCompletion) -> Vec<Event> {
+        match completion {
+            TaskCompletion::Login(outcome) => {
+                let effect = self.login.nexus.finish(outcome).await;
+                if let Some(state) = effect.state {
+                    self.state.nexus_login = state;
+                }
+                effect.events
+            }
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot::default()
+        let mut snapshot = Snapshot::default();
+        snapshot.account = AccountSnapshot {
+            nexus: self.state.nexus_login.clone(),
+        };
+        snapshot
     }
 
     pub(crate) fn begin_model_mutation(&mut self) -> &mut State {
@@ -52,7 +97,7 @@ impl ModManager {
             self.undo.pop_front();
         }
         self.redo.clear();
-        Arc::make_mut(&mut self.state)
+        &mut self.state
     }
     // ALWAYS BE idempotent, offline, free
     fn reconcile(&mut self) -> Vec<Event> {
@@ -89,19 +134,19 @@ impl ModManager {
     }
 }
 
-impl Default for ModManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn core() -> ModManager {
+        crate::testutil::mock_keyring();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<TaskCompletion>(64);
+        ModManager::new(tx)
+    }
+
     #[tokio::test]
     async fn ping_produces_pong_receipt_without_events() {
-        let mut core = ModManager::new();
+        let mut core = core();
         let (outcome, events) = core.execute(Command::Ping).await;
         assert_eq!(outcome, Outcome::Pong);
         assert_eq!(events, vec![]);
@@ -109,7 +154,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_produces_no_events() {
-        let mut core = ModManager::new();
+        let mut core = core();
         let (outcome, events) = core.execute(Command::Shutdown).await;
         assert_eq!(outcome, Outcome::Accepted);
         assert_eq!(events, vec![]);
@@ -117,13 +162,15 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_is_default_initially() {
-        let core = ModManager::new();
-        assert_eq!(core.snapshot(), Snapshot::default());
+        let core = core();
+        let mut expected = Snapshot::default();
+        expected.account.nexus = core.state.nexus_login.clone();
+        assert_eq!(core.snapshot(), expected);
     }
 
     #[tokio::test]
     async fn undo_restores_pre_mutation_state() {
-        let mut core = ModManager::new();
+        let mut core = core();
         core.begin_model_mutation().revision = 1;
         core.begin_model_mutation().revision = 2;
 
@@ -143,7 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn redo_replays_undone_mutations() {
-        let mut core = ModManager::new();
+        let mut core = core();
         core.begin_model_mutation().revision = 1;
         core.begin_model_mutation().revision = 2;
         core.execute(Command::Undo).await;
@@ -162,7 +209,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_mutation_clears_redo() {
-        let mut core = ModManager::new();
+        let mut core = core();
         core.begin_model_mutation().revision = 1;
         core.execute(Command::Undo).await;
 
@@ -173,7 +220,7 @@ mod tests {
 
     #[tokio::test]
     async fn undo_and_redo_emit_snapshot_then_reconcile_events() {
-        let mut core = ModManager::new();
+        let mut core = core();
         core.begin_model_mutation().revision = 1;
         core.begin_model_mutation().revision = 2;
 
@@ -186,7 +233,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_reconcile_is_a_no_op_when_world_agrees() {
-        let mut core = ModManager::new();
+        let mut core = core();
 
         let (outcome, events) = core.execute(Command::Reconcile).await;
         assert_eq!(outcome, Outcome::Accepted);

@@ -1,3 +1,4 @@
+mod login;
 mod parse;
 mod spawn;
 
@@ -5,6 +6,8 @@ use ariadne_core::{Client, Command, default_scope, default_state_dir};
 use clap::Parser;
 use parse::{Cli, Commands};
 use tokio::runtime::Handle;
+
+use crate::parse::NexusCommands::Login;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -17,14 +20,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ariadne_core::server::serve(&Handle::current(), &scope, &state_dir).await?;
         }
         Commands::Ping => run(Command::Ping, &scope, &state_dir).await?,
-        Commands::Shutdown => run(Command::Shutdown, &scope, &state_dir).await?,
+        Commands::Shutdown => shutdown(&scope).await,
         Commands::Undo => run(Command::Undo, &scope, &state_dir).await?,
         Commands::Redo => run(Command::Redo, &scope, &state_dir).await?,
         Commands::Reconcile => run(Command::Reconcile, &scope, &state_dir).await?,
+        Commands::Nexus {
+            command: nexus_command,
+        } => match nexus_command {
+            Login => login::nexus_login(&scope, &state_dir).await?,
+        },
     }
     Ok(())
 }
 
+async fn shutdown(scope: &str) {
+    let client = Client::new(scope);
+    match client.execute(Command::Shutdown).await {
+        Ok(o) => {
+            println!("{o:?}");
+        }
+        Err(_) => {}
+    }
+}
 async fn run(
     command: Command,
     scope: &str,

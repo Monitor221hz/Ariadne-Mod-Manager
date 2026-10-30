@@ -132,6 +132,7 @@ async fn serve_events<S>(
 mod tests {
     use super::*;
     use crate::client::Client;
+    use crate::testutil::mock_keyring;
     use tempfile::tempdir;
     use tokio::task::JoinHandle;
 
@@ -148,6 +149,7 @@ mod tests {
 
     impl TestServer {
         async fn start(test: &str) -> Self {
+            mock_keyring();
             let scope = unique_scope(test);
             let dir = tempdir().unwrap();
             let state_dir = Utf8Path::from_path(dir.path()).unwrap().to_owned();

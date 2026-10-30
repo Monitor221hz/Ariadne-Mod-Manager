@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Command {
@@ -8,6 +9,7 @@ pub enum Command {
     Redo,
 
     Reconcile,
+    NexusLogin,
     // modlist Enable, Disable, Reorder, AssignGroup,
     // job-spawning ResolveNxm, InstallArchive, ...
     // deployment  Deploy, PreviewDeployment, SetMountActive, ...
@@ -22,4 +24,5 @@ pub enum Outcome {
     Redone,
     NothingToRedo,
     Failed(String),
+    LoginPending(Url),
 }

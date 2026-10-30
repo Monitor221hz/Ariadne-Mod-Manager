@@ -1,10 +1,10 @@
 use secrecy::SecretString;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::http::{NexusHttp, RateLimits};
 use crate::{NexusError, http};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NexusAccount {
     pub name: String,
     pub is_premium: bool,
@@ -19,12 +19,18 @@ struct ValidateResponse {
     message: Option<String>,
 }
 
+#[derive(Debug, Clone)]
 pub struct AccountClient {
     http: NexusHttp,
 }
 
 impl AccountClient {
-    pub fn new(http: NexusHttp) -> Self {
+    pub fn new() -> Self {
+        AccountClient {
+            http: NexusHttp::default(),
+        }
+    }
+    pub fn with_http(http: NexusHttp) -> Self {
         AccountClient { http }
     }
 
@@ -58,7 +64,7 @@ mod tests {
 
     async fn client_for(server: &mockito::ServerGuard) -> AccountClient {
         set_api_base_override(Some(format!("{}/", server.url())));
-        AccountClient::new(NexusHttp::new(Client::new()))
+        AccountClient::with_http(NexusHttp::with_client(Client::new()))
     }
 
     #[tokio::test]

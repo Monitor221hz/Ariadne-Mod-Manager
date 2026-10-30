@@ -5,7 +5,7 @@ pub mod registration;
 pub mod resolver;
 pub mod sso;
 
-mod http;
+pub mod http;
 
 pub use http::{NexusHttp, RateLimits};
 

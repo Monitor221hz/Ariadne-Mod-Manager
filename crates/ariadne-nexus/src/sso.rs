@@ -39,6 +39,7 @@ struct SsoResponseData {
     api_key: Option<String>,
 }
 
+#[derive(Debug, Clone)]
 pub struct SsoSession {
     application_slug: String,
     session_id: Uuid,

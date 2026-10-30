@@ -1,5 +1,5 @@
 use secrecy::{ExposeSecret, SecretString};
-
+#[derive(Debug, Clone)]
 pub struct SecretStore {
     service: String,
 }
@@ -44,6 +44,7 @@ mod tests {
     }
     fn init_mock() {
         INIT.call_once(|| {
+            let _ = crate::SecretStore::new("ariadne-test-init").get_str("probe");
             keyring_core::set_default_store(keyring_core::mock::Store::new().unwrap());
         });
     }

@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::command::{Command, Outcome};
 use crate::event::{Event, Snapshot};
+use crate::jobs::TaskCompletion;
 use crate::manager::ModManager;
 
 const EVENT_CHANNEL_CAP: usize = 256;
@@ -74,10 +75,12 @@ impl Driver {
     pub fn spawn(runtime: &Handle) -> Self {
         let (request_tx, request_rx) = mpsc::channel::<DriverRequest>(REQUEST_CHANNEL_CAP);
         let (event_tx, _) = broadcast::channel::<Event>(EVENT_CHANNEL_CAP);
+        let (report_tx, report_rx) = mpsc::channel::<TaskCompletion>(REQUEST_CHANNEL_CAP);
         let stopped = CancellationToken::new();
         let join = runtime.spawn(run_loop(
-            ModManager::new(),
+            ModManager::new(report_tx),
             request_rx,
+            report_rx,
             event_tx.clone(),
             stopped.clone(),
         ));
@@ -119,24 +122,36 @@ impl Driver {
 async fn run_loop(
     mut core: ModManager,
     mut requests: mpsc::Receiver<DriverRequest>,
+    mut tasks: mpsc::Receiver<TaskCompletion>,
     events: broadcast::Sender<Event>,
     stopped: CancellationToken,
 ) {
-    while let Some(request) = requests.recv().await {
-        match request {
-            DriverRequest::Execute { command, reply } => {
-                let is_shutdown = matches!(command, Command::Shutdown);
-                let (outcome, produced) = core.execute(command).await;
-                for event in produced.iter() {
+    loop {
+        tokio::select! {
+            request = requests.recv() => {
+                match request {
+                    None => break,
+                    Some(DriverRequest::Execute { command, reply }) => {
+                        let is_shutdown = matches!(command, Command::Shutdown);
+                        let (outcome, produced) = core.execute(command).await;
+                        for event in produced.iter() {
+                            let _ = events.send(event.clone());
+                        }
+                        let _ = reply.send(outcome);
+                        if is_shutdown {
+                            break;
+                        }
+                    }
+                    Some(DriverRequest::Snapshot { reply }) => {
+                        let _ = reply.send(core.snapshot());
+                    }
+                }
+            },
+            Some(done) = tasks.recv() => {
+                let produced = core.handle_task_completion(done).await;
+                for event in &produced {
                     let _ = events.send(event.clone());
                 }
-                let _ = reply.send(outcome);
-                if is_shutdown {
-                    break;
-                }
-            }
-            DriverRequest::Snapshot { reply } => {
-                let _ = reply.send(core.snapshot());
             }
         }
     }
@@ -147,11 +162,17 @@ async fn run_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::mock_keyring;
     use tokio::runtime::Handle;
+
+    fn driver() -> Driver {
+        mock_keyring();
+        Driver::spawn(&Handle::current())
+    }
 
     #[tokio::test]
     async fn execute_ping_returns_pong_receipt() {
-        let handle = Driver::spawn(&Handle::current());
+        let handle = driver();
         let outcome = handle.execute(Command::Ping).await.unwrap();
         assert_eq!(outcome, Outcome::Pong);
         handle.execute(Command::Shutdown).await.unwrap();
@@ -160,7 +181,7 @@ mod tests {
 
     #[tokio::test]
     async fn ping_emits_no_broadcast() {
-        let handle = Driver::spawn(&Handle::current());
+        let handle = driver();
         let mut a = handle.events();
         let mut b = handle.events();
 
@@ -175,7 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn subscribe_returns_snapshot() {
-        let handle = Driver::spawn(&Handle::current());
+        let handle = driver();
 
         let (snapshot, _events) = handle.subscribe().await.unwrap();
         assert_eq!(snapshot, Snapshot::default());
@@ -186,7 +207,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_stops_the_driver() {
-        let handle = Driver::spawn(&Handle::current());
+        let handle = driver();
         let stopped = handle.stopped();
 
         handle.execute(Command::Shutdown).await.unwrap();
@@ -200,7 +221,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_handle_ends_loop_without_panic() {
-        let handle = Driver::spawn(&Handle::current());
+        let handle = driver();
         let stopped = handle.stopped();
         drop(handle);
         stopped.cancelled().await;
@@ -208,7 +229,7 @@ mod tests {
 
     #[tokio::test]
     async fn conduit_clone_shares_the_same_driver() {
-        let handle = Driver::spawn(&Handle::current());
+        let handle = driver();
         let conduit = handle.conduit();
         let mut events = conduit.events();
 

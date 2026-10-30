@@ -1,4 +1,7 @@
+use ariadne_nexus::account::NexusAccount;
 use serde::{Deserialize, Serialize};
+
+use crate::login::NexusLoginState;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -30,7 +33,10 @@ pub struct OverwriteEvent;
 pub struct MountEvent;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AccountEvent;
+pub enum AccountEvent {
+    NexusAuth(NexusAccount),
+    FailedAuth(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -58,4 +64,6 @@ pub struct OverwriteSnapshot;
 pub struct MountSnapshot;
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-pub struct AccountSnapshot;
+pub struct AccountSnapshot {
+    pub nexus: NexusLoginState,
+}

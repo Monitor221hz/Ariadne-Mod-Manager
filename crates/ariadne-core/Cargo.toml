@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ariadne-security.workspace = true
+ariadne-nexus.workspace = true
 tokio = { workspace = true, features = ["io-util", "time", "fs"] }
 tokio-util = { workspace = true, features = ["codec"] }
 interprocess.workspace = true
@@ -13,6 +15,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 camino.workspace = true
+uuid.workspace = true
+url.workspace = true
+secrecy.workspace = true
 bytes = "1.12.1"
 futures-util = { version = "0.3.31", features = ["sink"] }
 directories = "6.0.0"
@@ -22,3 +27,4 @@ whoami = "2.1.3"
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tempfile = "3.27.0"
+keyring-core = "1"
