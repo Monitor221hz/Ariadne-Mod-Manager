@@ -18,6 +18,8 @@ pub(crate) mod testutil {
 
     static INIT: Once = Once::new();
 
+    pub(crate) static API_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     pub(crate) fn mock_keyring() {
         INIT.call_once(|| {
             let _ = ariadne_security::SecretStore::new("ariadne-test-init").get_str("probe");

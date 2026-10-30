@@ -113,6 +113,18 @@ impl Client {
         }
     }
 
+    pub async fn snapshot(&self) -> Result<Snapshot, ClientError> {
+        let mut conn = self.connect().await?;
+        wire::send(&mut conn, &ClientMessage::Subscribe).await?;
+        let response: ServerMessage = wire::recv(&mut conn)
+            .await?
+            .ok_or(ClientError::ServerGone)?;
+        let ServerMessage::Snapshot(snapshot) = response else {
+            return Err(WireError::Unexpected("Snapshot").into());
+        };
+        Ok(snapshot)
+    }
+
     pub async fn subscribe(&self) -> Result<(Snapshot, EventStream), ClientError> {
         let mut conn = self.connect().await?;
         wire::send(&mut conn, &ClientMessage::Subscribe).await?;

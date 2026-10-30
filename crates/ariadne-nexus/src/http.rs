@@ -14,8 +14,7 @@ pub const NEXUS_APP_SLUG: &str = "monitor221hz-ariadne";
 
 static API_BASE_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
-#[cfg(test)]
-pub(crate) fn set_api_base_override(base: Option<String>) {
+pub fn set_api_base_override(base: Option<String>) {
     *API_BASE_OVERRIDE.lock() = base;
 }
 

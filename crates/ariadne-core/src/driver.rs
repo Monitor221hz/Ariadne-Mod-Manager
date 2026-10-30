@@ -242,4 +242,100 @@ mod tests {
         handle.execute(Command::Shutdown).await.unwrap();
         handle.join().await;
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn login_flow_end_to_end() {
+        use crate::manager::login::{LoginManager, NEXUS_KEY, NexusLogin};
+        use crate::testutil::API_TEST_LOCK;
+        use ariadne_nexus::http::set_api_base_override;
+        use ariadne_security::SecretStore;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let _guard = API_TEST_LOCK.lock();
+        mock_keyring();
+        let service = format!("ariadne-test-driver-login-{}", std::process::id());
+
+        let mut validate_server = mockito::Server::new_async().await;
+        let _validate_mock = validate_server
+            .mock("GET", "/users/validate")
+            .with_status(200)
+            .with_body(
+                r#"{"name":"testuser","is_premium":true,"profile_url":"https://www.nexusmods.com/u/testuser"}"#,
+            )
+            .create_async()
+            .await;
+        set_api_base_override(Some(format!("{}/", validate_server.url())));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                r#"{"success":true,"data":{"connection_token":"tok"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                r#"{"success":true,"data":{"api_key":"test-key"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        });
+
+        let login = LoginManager {
+            nexus: NexusLogin::with_service(&service).with_endpoint(format!("ws://{addr}")),
+        };
+        let (request_tx, request_rx) = mpsc::channel(64);
+        let (event_tx, mut events) = broadcast::channel(256);
+        let (report_tx, report_rx) = mpsc::channel(64);
+        let stopped = CancellationToken::new();
+        let core = ModManager::with_login(report_tx, login);
+        let join = tokio::spawn(run_loop(
+            core,
+            request_rx,
+            report_rx,
+            event_tx,
+            stopped.clone(),
+        ));
+
+        let (tx, rx) = oneshot::channel();
+        request_tx
+            .send(DriverRequest::Execute {
+                command: Command::NexusLogin,
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let outcome = rx.await.unwrap();
+        assert!(matches!(outcome, Outcome::LoginPending(_)));
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event,
+            Event::Account(crate::event::AccountEvent::NexusAuth(ref acc))
+                if acc.name == "testuser"
+        ));
+
+        let store = SecretStore::new(&service);
+        assert!(store.get_str(NEXUS_KEY).unwrap().is_some());
+
+        let (tx, rx) = oneshot::channel();
+        request_tx
+            .send(DriverRequest::Execute {
+                command: Command::Shutdown,
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap();
+        join.await.unwrap();
+        set_api_base_override(None);
+    }
 }

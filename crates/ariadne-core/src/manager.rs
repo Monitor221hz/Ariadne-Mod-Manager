@@ -30,7 +30,11 @@ pub struct ModManager {
 
 impl ModManager {
     pub fn new(report_tx: TaskSender) -> Self {
-        let mut login = LoginManager::new();
+        Self::with_login(report_tx, LoginManager::new())
+    }
+
+    pub(crate) fn with_login(report_tx: TaskSender, login: LoginManager) -> Self {
+        let mut login = login;
         let state = State {
             revision: 0,
             nexus_login: login.nexus.initial_state(),
@@ -140,6 +144,7 @@ impl ModManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ariadne_nexus::sso::SsoOutcome;
 
     fn core() -> ModManager {
         crate::testutil::mock_keyring();
@@ -241,5 +246,21 @@ mod tests {
         let (outcome, events) = core.execute(Command::Reconcile).await;
         assert_eq!(outcome, Outcome::Accepted);
         assert_eq!(events, vec![]);
+    }
+
+    #[tokio::test]
+    async fn handle_task_completion_login_failed_leaves_state_untouched() {
+        let mut core = core();
+        let before = core.state.nexus_login.clone();
+
+        let events = core
+            .handle_task_completion(TaskCompletion::Login(SsoOutcome::Failed("rejected".into())))
+            .await;
+
+        assert_eq!(core.state.nexus_login, before);
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Account(crate::event::AccountEvent::FailedAuth(_))]
+        ));
     }
 }

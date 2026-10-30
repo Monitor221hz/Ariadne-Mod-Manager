@@ -19,7 +19,7 @@ use crate::{
 };
 
 const SERVICE: &str = "ariadne";
-const NEXUS_KEY: &str = "nexus:api_key";
+pub const NEXUS_KEY: &str = "nexus:api_key";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NexusLoginState {
@@ -63,6 +63,7 @@ impl LoginEffect {
 pub struct NexusLogin {
     store: SecretStore,
     client: AccountClient,
+    sso_endpoint: String,
     pub creds: NexusCredentials,
 }
 
@@ -71,6 +72,7 @@ impl NexusLogin {
         Self {
             store: SecretStore::new(SERVICE),
             client: AccountClient::new(),
+            sso_endpoint: ariadne_nexus::sso::SSO_ENDPOINT.into(),
             creds: NexusCredentials::default(),
         }
     }
@@ -80,8 +82,15 @@ impl NexusLogin {
         Self {
             store: SecretStore::new(service),
             client: AccountClient::new(),
+            sso_endpoint: ariadne_nexus::sso::SSO_ENDPOINT.into(),
             creds: NexusCredentials::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.sso_endpoint = endpoint.into();
+        self
     }
 
     pub fn initial_state(&mut self) -> NexusLoginState {
@@ -131,12 +140,15 @@ impl NexusLogin {
     pub fn begin(&mut self, completion: TaskSender) -> Url {
         let session = SsoSession::new(http::NEXUS_APP_SLUG);
         let url = session.authorization_uri();
-        tokio::spawn(Self::login_task(session, completion));
+        let endpoint = self.sso_endpoint.clone();
+        tokio::spawn(Self::login_task(session, endpoint, completion));
         url
     }
 
-    async fn login_task(session: SsoSession, completion: TaskSender) {
-        let outcome = session.connect(CancellationToken::new()).await;
+    async fn login_task(session: SsoSession, endpoint: String, completion: TaskSender) {
+        let outcome = session
+            .connect_to(&endpoint, CancellationToken::new())
+            .await;
         let _ = completion.send(TaskCompletion::Login(outcome)).await;
     }
 
@@ -246,4 +258,129 @@ mod tests {
         assert_eq!(effect.state, None);
         assert!(effect.events.is_empty());
     }
+
+    use crate::testutil::API_TEST_LOCK;
+    use ariadne_nexus::http::set_api_base_override;
+
+    const VALIDATE_BODY: &str = r#"{"name":"testuser","is_premium":true,"profile_url":"https://www.nexusmods.com/u/testuser"}"#;
+
+    #[tokio::test]
+    async fn finish_failed_leaves_state_untouched() {
+        mock_keyring();
+        let mut login = NexusLogin::with_service(service("finish-failed"));
+
+        let effect = login
+            .finish(SsoOutcome::Failed("rejected by user".into()))
+            .await;
+
+        assert_eq!(effect.state, None);
+        assert!(matches!(
+            effect.events.as_slice(),
+            [Event::Account(AccountEvent::FailedAuth(_))]
+        ));
+    }
+
+    #[tokio::test]
+    async fn finish_authorized_persists_key_and_validates() {
+        let _guard = API_TEST_LOCK.lock();
+        let service = service("finish-authorized");
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/users/validate")
+            .with_status(200)
+            .with_body(VALIDATE_BODY)
+            .create_async()
+            .await;
+        set_api_base_override(Some(format!("{}/", server.url())));
+        let mut login = NexusLogin::with_service(&service);
+        let key = SecretString::from("fresh-key".to_owned());
+
+        let effect = login
+            .finish(SsoOutcome::Authorized(key.clone()))
+            .await;
+
+        match &effect.state {
+            Some(NexusLoginState::Validated(acc)) => {
+                assert_eq!(acc.name, "testuser");
+                assert!(acc.is_premium);
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+        match effect.events.as_slice() {
+            [Event::Account(AccountEvent::NexusAuth(acc))] => {
+                assert_eq!(acc.name, "testuser");
+            }
+            other => panic!("unexpected events: {other:?}"),
+        }
+        assert!(login.creds.api_key().is_some());
+        let store = SecretStore::new(&service);
+        let stored = store.get_str(NEXUS_KEY).unwrap();
+        assert!(stored.is_some());
+        mock.assert_async().await;
+        set_api_base_override(None);
+    }
+
+    #[tokio::test]
+    async fn ensure_validated_unvalidated_becomes_validated() {
+        let _guard = API_TEST_LOCK.lock();
+        let service = service("validate-becomes-validated");
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/users/validate")
+            .with_status(200)
+            .with_body(VALIDATE_BODY)
+            .create_async()
+            .await;
+        set_api_base_override(Some(format!("{}/", server.url())));
+        let mut login = login_with_key(&service);
+        login.initial_state();
+
+        let effect = login
+            .ensure_validated(&NexusLoginState::Unvalidated)
+            .await
+            .unwrap();
+
+        match &effect.state {
+            Some(NexusLoginState::Validated(acc)) => {
+                assert_eq!(acc.name, "testuser");
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+        assert!(matches!(
+            effect.events.as_slice(),
+            [Event::Account(AccountEvent::NexusAuth(_))]
+        ));
+        set_api_base_override(None);
+    }
+
+    #[tokio::test]
+    async fn ensure_validated_401_deletes_dead_key_and_logs_out() {
+        let _guard = API_TEST_LOCK.lock();
+        let service = service("validate-401");
+        let mut server = mockito::Server::new_async().await;
+        let _mock = server
+            .mock("GET", "/users/validate")
+            .with_status(401)
+            .create_async()
+            .await;
+        set_api_base_override(Some(format!("{}/", server.url())));
+        let mut login = login_with_key(&service);
+        login.initial_state();
+
+        let effect = login
+            .ensure_validated(&NexusLoginState::Unvalidated)
+            .await
+            .unwrap();
+
+        assert_eq!(effect.state, Some(NexusLoginState::LoggedOut));
+        assert!(matches!(
+            effect.events.as_slice(),
+            [Event::Account(AccountEvent::FailedAuth(_))]
+        ));
+        assert!(login.creds.api_key().is_none());
+        let store = SecretStore::new(&service);
+        assert!(store.get_str(NEXUS_KEY).unwrap().is_none());
+        set_api_base_override(None);
+    }
 }
+

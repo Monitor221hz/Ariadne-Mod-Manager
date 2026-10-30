@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-const SSO_ENDPOINT: &str = "wss://sso.nexusmods.com";
+pub const SSO_ENDPOINT: &str = "wss://sso.nexusmods.com";
 const PROTOCOL_VERSION: u32 = 2;
 const PING_INTERVAL_SECS: u64 = 30;
 
@@ -88,7 +88,7 @@ impl SsoSession {
             _ => None,
         }
     }
-    pub(crate) async fn connect_to(&self, endpoint: &str, cancel: CancellationToken) -> SsoOutcome {
+    pub async fn connect_to(&self, endpoint: &str, cancel: CancellationToken) -> SsoOutcome {
         let (mut stream, _) = match tokio_tungstenite::connect_async(endpoint).await {
             Ok(o) => o,
             Err(e) => {
