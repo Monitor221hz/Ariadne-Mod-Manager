@@ -1,7 +1,7 @@
 use ariadne_nexus::account::NexusAccount;
 use serde::{Deserialize, Serialize};
 
-use crate::login::NexusLoginState;
+use crate::manager::login::NexusLoginState;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 

@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let scope = default_scope();
     let state_dir = default_state_dir()?;
-
+    // to-do: console + dialoguer + indicatif
     match cli.command {
         Commands::Daemon => {
             ariadne_core::server::serve(&Handle::current(), &scope, &state_dir).await?;

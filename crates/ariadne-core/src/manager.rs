@@ -7,7 +7,10 @@ use ariadne_nexus::NexusError;
 use crate::command::{Command, Outcome};
 use crate::event::{AccountSnapshot, Event, Snapshot};
 use crate::jobs::{TaskCompletion, TaskSender};
-use crate::login::{LoginManager, NexusLoginState};
+
+use self::login::{LoginManager, NexusLoginState};
+
+pub mod login;
 
 const HISTORY_CAP: usize = 100;
 

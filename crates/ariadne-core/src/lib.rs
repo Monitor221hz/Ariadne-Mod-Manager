@@ -5,7 +5,6 @@ pub mod dirs;
 pub mod driver;
 pub mod event;
 pub mod jobs;
-pub mod login;
 pub mod manager;
 pub mod server;
 pub mod wire;
