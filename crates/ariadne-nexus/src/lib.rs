@@ -1,6 +1,6 @@
 pub mod account;
 pub mod files;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod registration;
 pub mod resolver;
 pub mod sso;
