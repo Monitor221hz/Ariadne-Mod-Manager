@@ -1,16 +1,17 @@
-use crate::config::SupportedGame;
 use camino::Utf8PathBuf;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Vendor {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum VendorId {
     Steam(u32),
     Gog(u32),
 }
-impl std::fmt::Display for Vendor {
+
+impl std::fmt::Display for VendorId {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Vendor::Steam(id) => write!(f, "steam_{id}"),
-            Vendor::Gog(id) => write!(f, "gog_{id}"),
+            VendorId::Steam(id) => write!(f, "steam_{id}"),
+            VendorId::Gog(id) => write!(f, "gog_{id}"),
         }
     }
 }
@@ -20,16 +21,16 @@ pub enum VendorParseError {
     InvalidId,
 }
 
-impl std::str::FromStr for Vendor {
+impl std::str::FromStr for VendorId {
     type Err = VendorParseError;
     fn from_str(name: &str) -> Result<Self, Self::Err> {
         if let Some(id) = name.strip_prefix("steam_") {
             id.parse::<u32>()
-                .map(Vendor::Steam)
+                .map(VendorId::Steam)
                 .map_err(|_| VendorParseError::InvalidId)
         } else if let Some(id) = name.strip_prefix("gog_") {
             id.parse::<u32>()
-                .map(Vendor::Gog)
+                .map(VendorId::Gog)
                 .map_err(|_| VendorParseError::InvalidId)
         } else {
             Err(VendorParseError::InvalidPrefix)
@@ -37,32 +38,32 @@ impl std::str::FromStr for Vendor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InstalledGame<'a> {
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct InstalledGame {
     pub path: Utf8PathBuf,
-    pub config: &'a SupportedGame,
-    pub vendor: Vendor,
+    pub vendor: VendorId,
 }
+
 pub mod steam;
 pub mod store;
 
 #[cfg(test)]
 mod tests {
-    use crate::location::{Vendor, VendorParseError};
+    use crate::location::{VendorId, VendorParseError};
     #[test]
     fn vendor_display_fromstr_roundtrip() {
-        let v = Vendor::Steam(489830);
+        let v = VendorId::Steam(489830);
         assert_eq!(v.to_string(), "steam_489830");
-        assert_eq!("steam_489830".parse::<Vendor>(), Ok(v))
+        assert_eq!("steam_489830".parse::<VendorId>(), Ok(v))
     }
     #[test]
     fn vendor_parse_rejects_bad_input() {
         assert_eq!(
-            "epic_1".parse::<Vendor>(),
+            "epic_1".parse::<VendorId>(),
             Err(VendorParseError::InvalidPrefix)
         );
         assert_eq!(
-            "steam_abc".parse::<Vendor>(),
+            "steam_abc".parse::<VendorId>(),
             Err(VendorParseError::InvalidId)
         )
     }

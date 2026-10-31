@@ -3,12 +3,6 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct VendorInfo {
-    pub steam: Option<u32>,
-    pub gog: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Executable {
     pub file: Utf8PathBuf,
     pub args: Vec<String>,
@@ -25,10 +19,10 @@ impl GamePath {
         installed_path.join(&self.path)
     }
 }
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SupportedGame {
     pub name: String,
-    pub vendors: VendorInfo,
     pub protocol_ids: IndexMap<String, String>,
     pub root: GamePath,
     pub deploy_paths: IndexMap<String, GamePath>,
@@ -48,8 +42,6 @@ mod tests {
         let game: SupportedGame = serde_json::from_str(SAMPLE).unwrap();
 
         assert_eq!(game.name, "Skyrim Special Edition");
-        assert_eq!(game.vendors.steam, Some(489830));
-        assert_eq!(game.vendors.gog, None);
         assert_eq!(
             game.protocol_ids.get("nxm").expect("nxm id not found"),
             "skyrimspecialedition"
@@ -77,7 +69,6 @@ mod tests {
 
     const SAMPLE: &str = r#"{
         "name": "Skyrim Special Edition",
-        "vendors": { "steam": 489830, "gog": null },
         "protocol_ids": { "nxm": "skyrimspecialedition", "modl": "skyrimse" },
         "root": { "path": "", "patterns": [] },
         "deploy_paths": {
