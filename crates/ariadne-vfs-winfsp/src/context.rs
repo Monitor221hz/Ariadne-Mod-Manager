@@ -23,7 +23,7 @@ use ariadne_vfs::{
             self, CopyUpCoordinator, CopyUpOutcome, CopyUpRole, TransferSlot, remove_whiteout,
         },
     },
-    vfs::{DiskEntry, SharedVirtualTree, VFSSettings},
+    vfs::{DiskEntry, SharedDiskEntry, SharedVirtualTree, VFSSettings},
     wildcard,
 };
 use camino::{Utf8Path, Utf8PathBuf};
@@ -194,14 +194,14 @@ fn set_basic_info_at_path(
     )
 }
 
-pub struct OverlayFileSystem {
-    tree: SharedVirtualTree,
-    settings: VFSSettings,
+pub struct OverlayFileSystem<P: Provider> {
+    tree: SharedVirtualTree<P>,
+    settings: VFSSettings<P>,
     copies: CopyUpCoordinator,
 }
 
-impl OverlayFileSystem {
-    pub fn new(tree: SharedVirtualTree, settings: VFSSettings) -> Self {
+impl<P: Provider> OverlayFileSystem<P> {
+    pub fn new(tree: SharedVirtualTree<P>, settings: VFSSettings<P>) -> Self {
         Self {
             tree,
             settings,
@@ -245,11 +245,11 @@ impl OverlayFileSystem {
         };
         let physical = writeback::materialize_dir(&mut tree, vpath)?;
         drop(tree);
-        self.notify_writeback(&provider, vpath);
+        self.notify_writeback(provider, vpath);
         Ok(physical)
     }
 
-    fn notify_writeback(&self, provider: &Provider, path: &str) {
+    fn notify_writeback(&self, provider: P, path: &str) {
         if let Some(events) = &self.settings.writeback_events {
             events.send(provider, path);
         }
@@ -310,7 +310,7 @@ impl OverlayFileSystem {
                             path: target.physical.clone(),
                         }),
                         NodeFlags::NONE,
-                        &target.provider,
+                        target.provider,
                         target.priority.clone(),
                     );
                     Ok(target.physical)
@@ -326,7 +326,7 @@ impl OverlayFileSystem {
                 scopeguard::ScopeGuard::into_inner(guard);
 
                 if result.is_ok() {
-                    self.notify_writeback(&target.provider, path);
+                    self.notify_writeback(target.provider, path);
                 }
                 result.map(|_| ())
             }
@@ -412,7 +412,7 @@ impl OverlayFileSystem {
         }
 
         let (target, physical) = writeback::prepare_create_path(&mut tree, path)?;
-        let provider = &target.provider;
+        let provider = target.provider;
         let priority = &target.priority;
 
         let security = |handle: HANDLE| -> winfsp::Result<()> {
@@ -535,7 +535,10 @@ fn file_info_from_metadata(metadata: &fs::Metadata) -> FileInfo {
     }
 }
 
-fn file_info_for_node(tree: &VirtualTree<Arc<DiskEntry>>, id: NodeId) -> winfsp::Result<FileInfo> {
+fn file_info_for_node<P: Provider>(
+    tree: &VirtualTree<P, SharedDiskEntry>,
+    id: NodeId,
+) -> winfsp::Result<FileInfo> {
     match tree.data_of(id) {
         Some(entry) => {
             let metadata = fs::metadata(&entry.path).map_err(|io| FspError::IO(io.kind()))?;
@@ -548,8 +551,8 @@ fn file_info_for_node(tree: &VirtualTree<Arc<DiskEntry>>, id: NodeId) -> winfsp:
     }
 }
 
-fn for_each_dir_entry(
-    tree: &VirtualTree<Arc<DiskEntry>>,
+fn for_each_dir_entry<P: Provider>(
+    tree: &VirtualTree<P, SharedDiskEntry>,
     node: NodeId,
     pattern: Option<&str>,
     sink: &mut dyn FnMut(&str, FileInfo) -> Result<()>,
@@ -595,7 +598,7 @@ impl OpenHandle {
     }
 }
 
-impl FileSystemContext for OverlayFileSystem {
+impl<P: Provider> FileSystemContext for OverlayFileSystem<P> {
     type FileContext = OpenHandle;
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> Result<()> {
@@ -893,7 +896,7 @@ impl FileSystemContext for OverlayFileSystem {
         context.pending_delete().store(false, Ordering::Relaxed);
 
         let path = file_name.to_string_lossy();
-        let result = (|| -> Result<Provider> {
+        let result = (|| -> Result<P> {
             let mut tree = self.tree.write();
 
             let Some(target) = writeback::resolve_create_target(&tree, &path) else {
@@ -907,12 +910,12 @@ impl FileSystemContext for OverlayFileSystem {
             }
             fs::File::create(&whiteout).map_err(|io| FspError::IO(io.kind()))?;
 
-            tree.push_delete_layer(&path, &target.provider, target.priority.clone());
+            tree.push_delete_layer(&path, target.provider, target.priority.clone());
             Ok(target.provider)
         })();
 
         if let Ok(provider) = result {
-            self.notify_writeback(&provider, &path);
+            self.notify_writeback(provider, &path);
         }
     }
 
@@ -977,14 +980,14 @@ impl FileSystemContext for OverlayFileSystem {
                         path: dest_physical,
                     }),
                     NodeFlags::NONE,
-                    &target.provider,
+                    target.provider,
                     target.priority.clone(),
                 );
-                tree.push_delete_layer(&old_path, &target.provider, target.priority);
+                tree.push_delete_layer(&old_path, target.provider, target.priority);
                 drop(tree);
 
                 *path.write() = new_path;
-                self.notify_writeback(&target.provider, &old_path);
+                self.notify_writeback(target.provider, &old_path);
                 Ok(())
             }
             OpenHandle::Directory { vpath, path, .. } => {
@@ -1055,16 +1058,16 @@ impl FileSystemContext for OverlayFileSystem {
                     &dest_physical,
                     &new_path,
                     LinkFlags::RECURSIVE | LinkFlags::WHITEOUTS,
-                    &provider,
+                    provider,
                     priority.clone(),
                 )
                 .map_err(|io| FspError::IO(io.kind()))?;
-                tree.push_delete_layer(&old_path, &provider, priority);
+                tree.push_delete_layer(&old_path, provider, priority);
                 drop(tree);
 
                 *vpath.write() = new_path;
                 *path.write() = Some(dest_physical);
-                self.notify_writeback(&provider, &old_path);
+                self.notify_writeback(provider, &old_path);
                 Ok(())
             }
         }
@@ -1251,7 +1254,7 @@ impl FileSystemContext for OverlayFileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ariadne_vfs::layer::{Priority, Provider};
+    use ariadne_vfs::layer::{Priority, ProviderId};
     use ariadne_vfs::tree::link::{LinkFlags, link_dir, link_file};
     use widestring::U16CString;
     use windows::Win32::Storage::FileSystem::{
@@ -1261,9 +1264,10 @@ mod tests {
     struct Fixture {
         _tmp: tempfile::TempDir,
         overwrite_dir: Utf8PathBuf,
+        overwrite_provider: ProviderId,
         mod_b_dir: Utf8PathBuf,
-        fs: OverlayFileSystem,
-        tree: SharedVirtualTree,
+        fs: OverlayFileSystem<ProviderId>,
+        tree: SharedVirtualTree<ProviderId>,
     }
 
     fn write_file(dir: &Utf8Path, rel: &str, content: &str) {
@@ -1293,15 +1297,10 @@ mod tests {
         write_file(&mod_b, "textures/armor.dds", "modB-armor");
         write_file(&mod_b, "scripts/deep/only.txt", "modB-script");
 
-        let providers: Vec<Provider> = ["base", "modA", "modB", "overwrite"]
-            .into_iter()
-            .map(|p| Provider(p.into()))
-            .collect();
-
-        let mut prios = Vec::new();
+        let mut providers = Vec::new();
         let mut prio = Priority::first();
-        for _ in &providers {
-            prios.push(prio.clone());
+        for _ in 0..4 {
+            providers.push((ProviderId::new(), prio.clone()));
             prio = prio.after();
         }
 
@@ -1312,8 +1311,8 @@ mod tests {
                 dir,
                 "",
                 LinkFlags::RECURSIVE,
-                &providers[i],
-                prios[i].clone(),
+                providers[i].0,
+                providers[i].1.clone(),
             )
             .unwrap();
         }
@@ -1322,16 +1321,16 @@ mod tests {
             &overwrite,
             "",
             LinkFlags::RECURSIVE | LinkFlags::CREATE_TARGET | LinkFlags::WHITEOUTS,
-            &providers[3],
-            prios[3].clone(),
+            providers[3].0,
+            providers[3].1.clone(),
         )
         .unwrap();
         link_file(
             &mut tree,
             &mod_b.join("scripts/deep/only.txt"),
             "virtual/deep/only.txt",
-            &providers[2],
-            prios[2].clone(),
+            providers[2].0,
+            providers[2].1.clone(),
         );
 
         let tree = Arc::new(RwLock::new(tree));
@@ -1346,6 +1345,7 @@ mod tests {
         Fixture {
             _tmp: tmp,
             overwrite_dir: overwrite,
+            overwrite_provider: providers[3].0,
             mod_b_dir: mod_b,
             fs,
             tree,
@@ -1831,7 +1831,7 @@ mod tests {
                 "readme.txt"
             ]
         );
-        assert!(events.iter().all(|e| e.provider.0.as_ref() == "overwrite"));
+        assert!(events.iter().all(|e| e.provider == fx.overwrite_provider));
     }
 
     #[test]

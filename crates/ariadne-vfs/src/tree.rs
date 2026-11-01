@@ -1,10 +1,12 @@
 pub mod link;
 pub mod relink;
+pub mod validation;
 pub mod writeback;
 use std::mem;
 
 use bitflags::bitflags;
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
 use uncased::{AsUncased, Uncased};
 
@@ -19,7 +21,7 @@ pub fn components(path: &str) -> impl Iterator<Item = &str> + '_ {
 }
 
 bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct NodeFlags: u8
     {
         const NONE = 0x0;
@@ -32,16 +34,16 @@ new_key_type! {
     pub struct NodeId;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VirtualNode<T> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualNode<K, V> {
     name: Box<str>,
     flags: NodeFlags,
-    layers: LayerStack<T>,
+    layers: LayerStack<K, V>,
     parent: Option<NodeId>,
     children: IndexMap<Uncased<'static>, NodeId>,
 }
 
-impl<T> VirtualNode<T> {
+impl<K: Provider, V> VirtualNode<K, V> {
     pub fn new_empty(name: Box<str>, flags: NodeFlags, parent: Option<NodeId>) -> Self {
         VirtualNode {
             name,
@@ -67,15 +69,15 @@ impl<T> VirtualNode<T> {
         self.name.as_ref()
     }
 
-    pub fn layers(&self) -> &LayerStack<T> {
+    pub fn layers(&self) -> &LayerStack<K, V> {
         &self.layers
     }
 
-    pub fn layers_mut(&mut self) -> &mut LayerStack<T> {
+    pub fn layers_mut(&mut self) -> &mut LayerStack<K, V> {
         &mut self.layers
     }
 
-    pub fn data(&self) -> Option<&T> {
+    pub fn data(&self) -> Option<&V> {
         self.layers().top_data()
     }
     pub fn flags(&self) -> NodeFlags {
@@ -83,34 +85,34 @@ impl<T> VirtualNode<T> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct VirtualTree<T> {
-    nodes: SlotMap<NodeId, VirtualNode<T>>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualTree<K, V> {
+    nodes: SlotMap<NodeId, VirtualNode<K, V>>,
     root: NodeId,
 }
 
-impl<T> std::ops::Index<NodeId> for VirtualTree<T> {
-    type Output = VirtualNode<T>;
+impl<K: Provider, V> std::ops::Index<NodeId> for VirtualTree<K, V> {
+    type Output = VirtualNode<K, V>;
     fn index(&self, id: NodeId) -> &Self::Output {
         &self.nodes[id]
     }
 }
 
-impl<T> std::ops::IndexMut<NodeId> for VirtualTree<T> {
+impl<K: Provider, V> std::ops::IndexMut<NodeId> for VirtualTree<K, V> {
     fn index_mut(&mut self, id: NodeId) -> &mut Self::Output {
         &mut self.nodes[id]
     }
 }
 
-impl<T> Default for VirtualTree<T> {
+impl<K: Provider, V> Default for VirtualTree<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> VirtualTree<T> {
+impl<K: Provider, V> VirtualTree<K, V> {
     pub fn new() -> Self {
-        let mut map: SlotMap<NodeId, VirtualNode<T>> = SlotMap::with_key();
+        let mut map: SlotMap<NodeId, VirtualNode<K, V>> = SlotMap::with_key();
         let root = map.insert(VirtualNode {
             name: "".into(),
             flags: NodeFlags::NONE,
@@ -129,51 +131,51 @@ impl<T> VirtualTree<T> {
         ""
     }
 
-    pub fn data_of(&self, id: NodeId) -> Option<&T> {
+    pub fn data_of(&self, id: NodeId) -> Option<&V> {
         self[id].layers().top_data()
     }
 
-    pub fn data(&self) -> Option<&T> {
+    pub fn data(&self) -> Option<&V> {
         self[self.root].layers().top_data()
     }
 
-    pub fn layers_of(&self, id: NodeId) -> &LayerStack<T> {
+    pub fn layers_of(&self, id: NodeId) -> &LayerStack<K, V> {
         self[id].layers()
     }
 
-    pub fn layers(&self) -> &LayerStack<T> {
+    pub fn layers(&self) -> &LayerStack<K, V> {
         self[self.root].layers()
     }
 
-    pub fn layers_of_mut(&mut self, id: NodeId) -> &mut LayerStack<T> {
+    pub fn layers_of_mut(&mut self, id: NodeId) -> &mut LayerStack<K, V> {
         self[id].layers_mut()
     }
 
-    pub fn provider_of(&self, id: NodeId) -> Option<&Provider> {
+    pub fn provider_of(&self, id: NodeId) -> Option<K> {
         self[id].layers().top_provider()
     }
 
-    pub fn provider_at_of(&self, id: NodeId, priority: &Priority) -> Option<&Provider> {
+    pub fn provider_at_of(&self, id: NodeId, priority: &Priority) -> Option<K> {
         self[id].layers().provider_at(priority)
     }
 
-    pub fn provider_at(&self, priority: &Priority) -> Option<&Provider> {
+    pub fn provider_at(&self, priority: &Priority) -> Option<K> {
         self.provider_at_of(self.root, priority)
     }
 
-    pub fn role_of(&self, id: NodeId) -> Option<&LayerRole<T>> {
+    pub fn role_of(&self, id: NodeId) -> Option<&LayerRole<V>> {
         self[id].layers().top_role()
     }
 
-    pub fn role(&self) -> Option<&LayerRole<T>> {
+    pub fn role(&self) -> Option<&LayerRole<V>> {
         self.layers().top_role()
     }
 
-    pub fn role_at_of(&self, id: NodeId, priority: &Priority) -> Option<&LayerRole<T>> {
+    pub fn role_at_of(&self, id: NodeId, priority: &Priority) -> Option<&LayerRole<V>> {
         self[id].layers().role_at(priority)
     }
 
-    pub fn role_at(&self, priority: &Priority) -> Option<&LayerRole<T>> {
+    pub fn role_at(&self, priority: &Priority) -> Option<&LayerRole<V>> {
         self.role_at_of(self.root, priority)
     }
 
@@ -181,7 +183,7 @@ impl<T> VirtualTree<T> {
         self[id].layers().top_visible()
     }
 
-    pub fn layers_mut(&mut self) -> &mut LayerStack<T> {
+    pub fn layers_mut(&mut self) -> &mut LayerStack<K, V> {
         self.layers_of_mut(self.root)
     }
 
@@ -233,7 +235,7 @@ impl<T> VirtualTree<T> {
         self[id].is_deleted()
     }
 
-    pub fn get(&self, id: NodeId) -> Option<&VirtualNode<T>> {
+    pub fn get(&self, id: NodeId) -> Option<&VirtualNode<K, V>> {
         self.nodes.get(id)
     }
 
@@ -279,6 +281,14 @@ impl<T> VirtualTree<T> {
         self.children_of(self.root)
     }
 
+    pub fn children_len_of(&self, id: NodeId) -> usize {
+        self[id].children.len()
+    }
+
+    pub fn children_len(&self) -> usize {
+        self.children_len_of(self.root)
+    }
+
     pub fn visible_children_of<'a>(&'a self, id: NodeId) -> impl Iterator<Item = NodeId> + 'a {
         self.children_of(id).filter(|&c| self.is_visible_of(c))
     }
@@ -303,7 +313,7 @@ impl<T> VirtualTree<T> {
         self.visible_child_of(self.root, name)
     }
 
-    pub fn push_from(&mut self, parent_id: NodeId, mut child: VirtualNode<T>) -> NodeId {
+    pub fn push_from(&mut self, parent_id: NodeId, mut child: VirtualNode<K, V>) -> NodeId {
         let key = Uncased::from_owned(child.name.to_string());
         child.parent = Some(parent_id);
         let child_id = self.nodes.insert(child);
@@ -314,7 +324,7 @@ impl<T> VirtualTree<T> {
         child_id
     }
 
-    pub fn push(&mut self, child: VirtualNode<T>) -> NodeId {
+    pub fn push(&mut self, child: VirtualNode<K, V>) -> NodeId {
         self.push_from(self.root, child)
     }
 
@@ -468,7 +478,7 @@ impl<T> VirtualTree<T> {
         id: NodeId,
         old_priority: &Priority,
         new_priority: Priority,
-        provider: &Provider,
+        provider: K,
     ) {
         self[id]
             .layers_mut()
@@ -479,7 +489,7 @@ impl<T> VirtualTree<T> {
         &mut self,
         old_priority: &Priority,
         new_priority: Priority,
-        provider: &Provider,
+        provider: K,
     ) {
         self.reprioritize_layer_from(self.root, old_priority, new_priority, provider);
     }
@@ -489,7 +499,7 @@ impl<T> VirtualTree<T> {
         id: NodeId,
         path: &str,
         flags: NodeFlags,
-        f: impl FnOnce(&mut LayerStack<T>) -> usize,
+        f: impl FnOnce(&mut LayerStack<K, V>) -> usize,
     ) -> NodeId {
         let mut current = id;
         let mut name: &str = "";
@@ -524,9 +534,9 @@ impl<T> VirtualTree<T> {
         id: NodeId,
         path: &str,
         flags: NodeFlags,
-        provider: &Provider,
+        provider: K,
         priority: Priority,
-        role: LayerRole<T>,
+        role: LayerRole<V>,
     ) -> NodeId {
         match role {
             LayerRole::Delete => self.push_delete_layer_from(id, path, provider, priority),
@@ -543,9 +553,9 @@ impl<T> VirtualTree<T> {
         &mut self,
         path: &str,
         flags: NodeFlags,
-        provider: &Provider,
+        provider: K,
         priority: Priority,
-        role: LayerRole<T>,
+        role: LayerRole<V>,
     ) -> NodeId {
         self.push_layer_from(self.root, path, flags, provider, priority, role)
     }
@@ -554,9 +564,9 @@ impl<T> VirtualTree<T> {
         &mut self,
         id: NodeId,
         path: &str,
-        data: Option<T>,
+        data: Option<V>,
         flags: NodeFlags,
-        provider: &Provider,
+        provider: K,
         priority: Priority,
     ) -> NodeId {
         self.upsert_layer_from(id, path, flags, |l| l.overlay_dir(provider, data, priority))
@@ -565,9 +575,9 @@ impl<T> VirtualTree<T> {
     pub fn push_dir_layer(
         &mut self,
         path: &str,
-        data: Option<T>,
+        data: Option<V>,
         flags: NodeFlags,
-        provider: &Provider,
+        provider: K,
         priority: Priority,
     ) -> NodeId {
         self.push_dir_layer_from(self.root, path, data, flags, provider, priority)
@@ -577,9 +587,9 @@ impl<T> VirtualTree<T> {
         &mut self,
         id: NodeId,
         path: &str,
-        data: T,
+        data: V,
         flags: NodeFlags,
-        provider: &Provider,
+        provider: K,
         priority: Priority,
     ) -> NodeId {
         self.upsert_layer_from(id, path, flags, |l| {
@@ -590,9 +600,9 @@ impl<T> VirtualTree<T> {
     pub fn push_file_layer(
         &mut self,
         path: &str,
-        data: T,
+        data: V,
         flags: NodeFlags,
-        provider: &Provider,
+        provider: K,
         priority: Priority,
     ) -> NodeId {
         self.push_file_layer_from(self.root, path, data, flags, provider, priority)
@@ -602,7 +612,7 @@ impl<T> VirtualTree<T> {
         &mut self,
         id: NodeId,
         path: &str,
-        provider: &Provider,
+        provider: K,
         priority: Priority,
     ) -> NodeId {
         self.upsert_layer_from(id, path, NodeFlags::NONE, |l| {
@@ -610,25 +620,20 @@ impl<T> VirtualTree<T> {
         })
     }
 
-    pub fn push_delete_layer(
-        &mut self,
-        path: &str,
-        provider: &Provider,
-        priority: Priority,
-    ) -> NodeId {
+    pub fn push_delete_layer(&mut self, path: &str, provider: K, priority: Priority) -> NodeId {
         self.push_delete_layer_from(self.root, path, provider, priority)
     }
 
     pub fn remove_layer_from(
         &mut self,
         id: NodeId,
-        provider: &Provider,
+        provider: K,
         priority: &Priority,
-    ) -> Option<Layer<T>> {
+    ) -> Option<Layer<K, V>> {
         self.layers_of_mut(id).remove_layer(provider, priority)
     }
 
-    pub fn remove_layer(&mut self, provider: &Provider, priority: &Priority) -> Option<Layer<T>> {
+    pub fn remove_layer(&mut self, provider: K, priority: &Priority) -> Option<Layer<K, V>> {
         self.remove_layer_from(self.root, provider, priority)
     }
 
@@ -668,37 +673,31 @@ impl<T> VirtualTree<T> {
 #[cfg(test)]
 pub mod tests {
     use crate::{
-        layer::{Priority, Provider},
+        layer::{Priority, ProviderId},
         tree::{NodeFlags, VirtualTree},
     };
-    fn new_providers() -> Vec<(Provider, Priority)> {
-        let mut vec = Vec::new();
+
+    type Tree = VirtualTree<ProviderId, String>;
+
+    fn new_providers() -> Vec<(ProviderId, Priority)> {
+        let mut providers = Vec::new();
         let mut priority = Priority::first();
-        vec.push((Provider("base".into()), priority.clone()));
-        priority = priority.after();
-        vec.push((Provider("modA".into()), priority.clone()));
-        priority = priority.after();
-        vec.push((Provider("modB".into()), priority.clone()));
-        priority = priority.after();
-        vec.push((Provider("modC".into()), priority.clone()));
-        priority = priority.after();
-        vec.push((Provider("modD".into()), priority.clone()));
-        priority = priority.after();
-        vec.push((Provider("modE".into()), priority.clone()));
-        priority = priority.after();
-        vec.push((Provider("modF".into()), priority.clone()));
-        vec
+        for _ in 0..7 {
+            providers.push((ProviderId::new(), priority.clone()));
+            priority = priority.after();
+        }
+        providers
     }
 
-    fn new_tree(providers: &[(Provider, Priority)]) -> VirtualTree<String> {
-        let mut tree: VirtualTree<String> = VirtualTree::new();
+    fn new_tree(providers: &[(ProviderId, Priority)]) -> Tree {
+        let mut tree: Tree = VirtualTree::new();
 
         tree.pseudo_dir_all("data/meshes");
-        let (provider, priority) = &providers[0];
-        let (provider_a, priority_a) = &providers[1];
-        let (provider_b, priority_b) = &providers[2];
-        let (provider_c, priority_c) = &providers[3];
-        let (provider_d, priority_d) = &providers[4];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
+        let (provider_a, priority_a) = (providers[1].0, &providers[1].1);
+        let (provider_b, priority_b) = (providers[2].0, &providers[2].1);
+        let (provider_c, priority_c) = (providers[3].0, &providers[3].1);
+        let (provider_d, priority_d) = (providers[4].0, &providers[4].1);
 
         tree.push_file_layer(
             "SkyrimSE.exe",
@@ -763,7 +762,7 @@ pub mod tests {
     fn find_deep_resolves() {
         let providers = new_providers();
         let tree = new_tree(&providers);
-        let provider_a = &providers[1].0;
+        let provider_a = providers[1].0;
         assert_eq!(
             tree.layers_of(tree.find("data/meshes/weapons/sword.nif").unwrap())
                 .top()
@@ -856,8 +855,8 @@ pub mod tests {
     #[test]
     fn push_file_creates_pseudo_dirs() {
         let providers = new_providers();
-        let mut tree: VirtualTree<String> = VirtualTree::new();
-        let (provider, priority) = &providers[0];
+        let mut tree: Tree = VirtualTree::new();
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let file = tree.push_file_layer(
             "a/b/c/d.txt",
             "payload".into(),
@@ -877,7 +876,7 @@ pub mod tests {
     fn push_file_higher_priority_overwrites() {
         let providers = new_providers();
         let mut tree = new_tree(&providers);
-        let (provider_c, priority_c) = &providers[3];
+        let (provider_c, priority_c) = (providers[3].0, &providers[3].1);
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modC".into(),
@@ -896,8 +895,8 @@ pub mod tests {
     fn push_dir_higher_priority_overwrites() {
         let providers = new_providers();
         let mut tree = new_tree(&providers);
-        let (provider_c, priority_c) = &providers[3];
-        let (provider_d, priority_d) = &providers[4];
+        let (provider_c, priority_c) = (providers[3].0, &providers[3].1);
+        let (provider_d, priority_d) = (providers[4].0, &providers[4].1);
         let dir = tree.push_dir_layer(
             "data/meshes/armor",
             None,
@@ -919,7 +918,7 @@ pub mod tests {
     fn push_file_on_pseudo_dir_replaced() {
         let providers = new_providers();
         let mut tree = new_tree(&providers);
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let file = tree.push_file_layer(
             "data/meshes",
             "now-a-file".into(),
@@ -935,8 +934,8 @@ pub mod tests {
     #[test]
     fn pseudo_dir_file_layer_stays_file() {
         let providers = new_providers();
-        let mut tree: VirtualTree<String> = VirtualTree::new();
-        let (provider, priority) = &providers[0];
+        let mut tree: Tree = VirtualTree::new();
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         tree.push_file_layer(
             "x/y.txt",
             "data".into(),
@@ -1027,7 +1026,7 @@ pub mod tests {
     fn visible_child_not_deleted_file() {
         let providers = new_providers();
         let mut tree = new_tree(&providers);
-        let (provider_c, priority_c) = &providers[3];
+        let (provider_c, priority_c) = (providers[3].0, &providers[3].1);
         tree.push_delete_layer(
             "data/meshes/weapons/sword.nif",
             provider_c,
@@ -1054,7 +1053,7 @@ pub mod tests {
     fn find_resolvable_ignores_missing_or_file_with_children() {
         let providers = new_providers();
         let mut tree = new_tree(&providers);
-        let (provider_c, priority_c) = &providers[3];
+        let (provider_c, priority_c) = (providers[3].0, &providers[3].1);
         assert!(
             tree.find_resolvable("data/meshes/weapons/axe.nif")
                 .is_none()
@@ -1077,7 +1076,7 @@ pub mod tests {
     fn walk_resolvable_stops_at_file_with_children() {
         let providers = new_providers();
         let mut tree = new_tree(&providers);
-        let (provider_c, priority_c) = &providers[3];
+        let (provider_c, priority_c) = (providers[3].0, &providers[3].1);
         tree.push_file_layer(
             "data/meshes/weapons",
             "modC".into(),
@@ -1096,10 +1095,10 @@ pub mod tests {
     fn push_file_layer_multiple_providers_resolves_peels() {
         let providers = new_providers();
         let mut tree = new_tree(&providers);
-        let (provider_c, priority_c) = &providers[3];
-        let (provider_d, priority_d) = &providers[4];
-        let (provider_e, priority_e) = &providers[5];
-        let (provider_f, priority_f) = &providers[6];
+        let (provider_c, priority_c) = (providers[3].0, &providers[3].1);
+        let (provider_d, priority_d) = (providers[4].0, &providers[4].1);
+        let (provider_e, priority_e) = (providers[5].0, &providers[5].1);
+        let (provider_f, priority_f) = (providers[6].0, &providers[6].1);
         tree.push_file_layer(
             "data/meshes/weapons/sword.nif",
             "modC".into(),
@@ -1149,7 +1148,7 @@ pub mod tests {
         assert_eq!(tree.data_of(file).unwrap(), "modC");
     }
 
-    fn wildcard_paths(tree: &VirtualTree<String>, pattern: &str) -> Vec<String> {
+    fn wildcard_paths(tree: &Tree, pattern: &str) -> Vec<String> {
         tree.wildcard(pattern).map(|id| tree.path_of(id)).collect()
     }
 
@@ -1253,7 +1252,7 @@ pub mod tests {
             wildcard_paths(&tree, "data/meshes/*/sword.nif"),
             vec!["data\\meshes\\weapons\\sword.nif"]
         );
-        let (provider_e, priority_e) = &providers[5];
+        let (provider_e, priority_e) = (providers[5].0, &providers[5].1);
         tree.push_delete_layer("data/meshes/weapons", provider_e, priority_e.clone());
         assert!(tree.wildcard("data/meshes/*/sword.nif").next().is_none());
     }

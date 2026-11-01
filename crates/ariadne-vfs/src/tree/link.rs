@@ -1,9 +1,9 @@
-use std::{fs, io, sync::Arc};
+use std::{fs, io};
 
 use crate::{
     layer::{Priority, Provider},
     tree::{NodeFlags, NodeId, VirtualTree},
-    vfs::{DiskEntry, WHITEOUT_EXT},
+    vfs::{DiskEntry, SharedDiskEntry, WHITEOUT_EXT},
 };
 use bitflags::bitflags;
 use camino::{Utf8Path, Utf8PathBuf};
@@ -20,11 +20,11 @@ bitflags! {
     }
 }
 
-pub fn link_file(
-    tree: &mut VirtualTree<Arc<DiskEntry>>,
+pub fn link_file<P: Provider>(
+    tree: &mut VirtualTree<P, SharedDiskEntry>,
     physical_path: &Utf8Path,
     virtual_path: &str,
-    provider: &Provider,
+    provider: P,
     priority: Priority,
 ) -> NodeId {
     tree.push_file_layer(
@@ -39,12 +39,12 @@ pub fn link_file(
     )
 }
 
-pub fn link_dir(
-    tree: &mut VirtualTree<Arc<DiskEntry>>,
+pub fn link_dir<P: Provider>(
+    tree: &mut VirtualTree<P, SharedDiskEntry>,
     physical_path: &Utf8Path,
     virtual_path: &str,
     flags: LinkFlags,
-    provider: &Provider,
+    provider: P,
     priority: Priority,
 ) -> io::Result<NodeId> {
     let dir_entries = fs::read_dir(physical_path)?; // rayon walk in the future?
@@ -140,28 +140,28 @@ pub fn link_dir(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::Arc};
+    use std::fs;
 
     use camino::{Utf8Path, Utf8PathBuf};
     use tempfile::tempdir;
 
     use super::{LinkFlags, link_dir, link_file};
     use crate::{
-        layer::{LayerRole, Priority, Provider},
+        layer::{LayerRole, Priority, ProviderId},
         tree::{NodeFlags, NodeId, VirtualTree},
-        vfs::{DiskEntry, WHITEOUT_EXT},
+        vfs::{SharedDiskEntry, WHITEOUT_EXT},
     };
 
-    type Tree = VirtualTree<Arc<DiskEntry>>;
+    type Tree = VirtualTree<ProviderId, SharedDiskEntry>;
 
-    fn new_providers() -> Vec<(Provider, Priority)> {
-        let mut vec = Vec::new();
+    fn new_providers() -> Vec<(ProviderId, Priority)> {
+        let mut providers = Vec::new();
         let mut priority = Priority::first();
-        for name in ["A", "B", "C"] {
-            vec.push((Provider(name.into()), priority.clone()));
+        for _ in 0..3 {
+            providers.push((ProviderId::new(), priority.clone()));
             priority = priority.after();
         }
-        vec
+        providers
     }
 
     fn write_file(root: &Utf8Path, rel: &str) -> Utf8PathBuf {
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn link_file_resolves_at_virtual_path() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let physical = write_file(root, "mod/foo.txt");
@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn link_dir_non_recursive_links_top_level_only() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_dir = root.join("mod");
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn link_dir_recursive_links_full_depth() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_dir = root.join("mod");
@@ -275,8 +275,8 @@ mod tests {
     #[test]
     fn whiteout_on_existing_file_hides_preserving_backing() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let physical = write_file(root, "mod/foo.txt");
@@ -321,7 +321,7 @@ mod tests {
     #[test]
     fn whiteout_on_absent_path_creates_bare_delete_layer() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let wh_dir = root.join("wh");
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn whiteout_scan_order_is_irrelevant() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
 
         let tmp_a = tempdir().unwrap();
         let root_a = Utf8Path::from_path(tmp_a.path()).unwrap();
@@ -417,9 +417,9 @@ mod tests {
     #[test]
     fn higher_priority_provider_overrides_whiteout() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
-        let (provider_c, priority_c) = &providers[2];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
+        let (provider_c, priority_c) = (providers[2].0, &providers[2].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let physical_a = write_file(root, "mod_a/foo.txt");
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn create_target_flag_lands_on_head_and_nested_dirs() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let out_dir = root.join("out");
@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn link_dir_on_nonexistent_path_errs_without_partial_tree() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let missing = root.join("does-not-exist");

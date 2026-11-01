@@ -1,25 +1,28 @@
-use crate::vfs::{
-    MountError, MountGuard, SharedVirtualTree, UnmountError, VFSCapabilities, VFSSettings,
-    VirtualFileSystem,
+use crate::{
+    layer::Provider,
+    vfs::{
+        MountError, MountGuard, SharedVirtualTree, UnmountError, VFSCapabilities, VFSSettings,
+        VirtualFileSystem,
+    },
 };
 
 #[derive(Debug, Clone)]
-pub struct MockFilesystem {
-    tree: Option<SharedVirtualTree>,
-    settings: Option<VFSSettings>,
+pub struct MockFilesystem<P: Provider> {
+    tree: Option<SharedVirtualTree<P>>,
+    settings: Option<VFSSettings<P>>,
     pub unmounted: bool,
 }
 
-impl MockFilesystem {
-    pub fn mounted_tree(&self) -> Option<&SharedVirtualTree> {
+impl<P: Provider> MockFilesystem<P> {
+    pub fn mounted_tree(&self) -> Option<&SharedVirtualTree<P>> {
         self.tree.as_ref()
     }
-    pub fn settings(&self) -> Option<&VFSSettings> {
+    pub fn settings(&self) -> Option<&VFSSettings<P>> {
         self.settings.as_ref()
     }
 }
 
-impl VirtualFileSystem for MockFilesystem {
+impl<P: Provider> VirtualFileSystem<P> for MockFilesystem<P> {
     fn capabilities(&self) -> VFSCapabilities {
         VFSCapabilities::all()
     }
@@ -28,9 +31,9 @@ impl VirtualFileSystem for MockFilesystem {
         Ok(())
     }
     fn mount(
-        tree: SharedVirtualTree,
-        settings: VFSSettings,
-    ) -> Result<MountGuard<MockFilesystem>, MountError> {
+        tree: SharedVirtualTree<P>,
+        settings: VFSSettings<P>,
+    ) -> Result<MountGuard<Self, P>, MountError> {
         Ok(MountGuard::new(Self {
             tree: Some(tree),
             settings: Some(settings),

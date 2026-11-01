@@ -7,16 +7,19 @@ repository.workspace = true
 
 [dependencies]
 arc-swap = "1"
-bitflags = "2.13.2"
-camino.workspace = true
+bitflags.workspace = true
+camino = { workspace = true, features = ["serde1"] }
+serde.workspace = true
 crossbeam-channel = "0.5"
-fractional_index = "2.0.2"
-indexmap = "2.14.2"
+fractional_index = { version = "2.0.2", features = ["serde"] }
+indexmap.workspace = true
+uncased.workspace = true
+slotmap.workspace = true
 parking_lot = "0.12"
 pathdiff = { version = "0.2.3", features = ["camino"] }
-slotmap = "1.1.1"
-smallvec = { version = "1.16.3", features = ["write", "union", "const_generics", "const_new"] }
-uncased = "0.9.10"
+smallvec = { version = "1.16.3", features = ["write", "union", "const_generics", "const_new", "serde"] }
+xid = "1"
+
 
 
 [dev-dependencies]

@@ -1,17 +1,15 @@
-use std::sync::Arc;
-
 use crate::{
     layer::{Priority, Provider},
     tree::{NodeId, VirtualTree},
-    vfs::DiskEntry,
+    vfs::SharedDiskEntry,
 };
 
-fn merge(
-    dest_tree: &mut VirtualTree<Arc<DiskEntry>>,
-    src_tree: &VirtualTree<Arc<DiskEntry>>,
+fn merge<P: Provider>(
+    dest_tree: &mut VirtualTree<P, SharedDiskEntry>,
+    src_tree: &VirtualTree<P, SharedDiskEntry>,
     dest_node: NodeId,
     src_node: NodeId,
-    provider: &Provider,
+    provider: P,
     priority: Priority,
 ) {
     for src_child in src_tree.children_of(src_node) {
@@ -40,12 +38,12 @@ fn merge(
     }
 }
 
-fn exclude(
-    dest_tree: &mut VirtualTree<Arc<DiskEntry>>,
-    src_tree: &VirtualTree<Arc<DiskEntry>>,
+fn exclude<P: Provider>(
+    dest_tree: &mut VirtualTree<P, SharedDiskEntry>,
+    src_tree: &VirtualTree<P, SharedDiskEntry>,
     dest_node: NodeId,
     src_node: NodeId,
-    provider: &Provider,
+    provider: P,
     priority: Priority,
 ) {
     for src_child in src_tree.children_of(src_node) {
@@ -67,12 +65,12 @@ fn exclude(
     }
 }
 
-fn resort(
-    dest_tree: &mut VirtualTree<Arc<DiskEntry>>,
-    src_tree: &VirtualTree<Arc<DiskEntry>>,
+fn resort<P: Provider>(
+    dest_tree: &mut VirtualTree<P, SharedDiskEntry>,
+    src_tree: &VirtualTree<P, SharedDiskEntry>,
     dest_node: NodeId,
     src_node: NodeId,
-    provider: &Provider,
+    provider: P,
     old_priority: &Priority,
     new_priority: Priority,
 ) {
@@ -99,10 +97,10 @@ fn resort(
 }
 
 // multilayer src/mod trees later? fomod variant selection, base and hotfix composition. but still, yagni.
-pub fn fold_in(
-    dest_tree: &mut VirtualTree<Arc<DiskEntry>>,
-    src_tree: &VirtualTree<Arc<DiskEntry>>,
-    provider: &Provider,
+pub fn fold_in<P: Provider>(
+    dest_tree: &mut VirtualTree<P, SharedDiskEntry>,
+    src_tree: &VirtualTree<P, SharedDiskEntry>,
+    provider: P,
     priority: Priority,
 ) {
     merge(
@@ -118,10 +116,10 @@ pub fn fold_in(
     }
 }
 
-pub fn cut_out(
-    dest_tree: &mut VirtualTree<Arc<DiskEntry>>,
-    src_tree: &VirtualTree<Arc<DiskEntry>>,
-    provider: &Provider,
+pub fn cut_out<P: Provider>(
+    dest_tree: &mut VirtualTree<P, SharedDiskEntry>,
+    src_tree: &VirtualTree<P, SharedDiskEntry>,
+    provider: P,
     priority: Priority,
 ) {
     exclude(
@@ -137,10 +135,10 @@ pub fn cut_out(
     }
 }
 
-pub fn reorder(
-    dest_tree: &mut VirtualTree<Arc<DiskEntry>>,
-    src_tree: &VirtualTree<Arc<DiskEntry>>,
-    provider: &Provider,
+pub fn reorder<P: Provider>(
+    dest_tree: &mut VirtualTree<P, SharedDiskEntry>,
+    src_tree: &VirtualTree<P, SharedDiskEntry>,
+    provider: P,
     old_priority: &Priority,
     new_priority: Priority,
 ) {
@@ -160,31 +158,31 @@ pub fn reorder(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, sync::Arc};
+    use std::fs;
 
     use camino::{Utf8Path, Utf8PathBuf};
     use tempfile::tempdir;
 
     use super::{cut_out, fold_in, reorder};
     use crate::{
-        layer::{LayerRole, Priority, Provider},
+        layer::{LayerRole, Priority, ProviderId},
         tree::{
             NodeFlags, NodeId, VirtualTree,
             link::{LinkFlags, link_dir, link_file},
         },
-        vfs::{DiskEntry, WHITEOUT_EXT},
+        vfs::{SharedDiskEntry, WHITEOUT_EXT},
     };
 
-    type Tree = VirtualTree<Arc<DiskEntry>>;
+    type Tree = VirtualTree<ProviderId, SharedDiskEntry>;
 
-    fn new_providers() -> Vec<(Provider, Priority)> {
-        let mut vec = Vec::new();
+    fn new_providers() -> Vec<(ProviderId, Priority)> {
+        let mut providers = Vec::new();
         let mut priority = Priority::first();
-        for name in ["A", "B", "C"] {
-            vec.push((Provider(name.into()), priority.clone()));
+        for _ in 0..3 {
+            providers.push((ProviderId::new(), priority.clone()));
             priority = priority.after();
         }
-        vec
+        providers
     }
 
     fn write_file(root: &Utf8Path, rel: &str) -> Utf8PathBuf {
@@ -211,7 +209,7 @@ mod tests {
         dir: &Utf8Path,
         virtual_path: &str,
         flags: LinkFlags,
-        provider: &Provider,
+        provider: ProviderId,
         priority: &Priority,
     ) -> Tree {
         let mut local = Tree::new();
@@ -230,7 +228,7 @@ mod tests {
     #[test]
     fn fold_merges_multi_component_virtual_path() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_dir = root.join("mod");
@@ -260,8 +258,8 @@ mod tests {
     #[test]
     fn fold_conflict_layers_by_priority() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -290,7 +288,7 @@ mod tests {
     #[test]
     fn fold_places_nested_whiteout_at_nested_path() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let wh_dir = root.join("wh");
@@ -319,8 +317,8 @@ mod tests {
     #[test]
     fn fold_delete_shadows_lower_priority_file() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -352,7 +350,7 @@ mod tests {
     #[test]
     fn fold_root_level_link_backs_global_root() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_dir = root.join("mod");
@@ -384,7 +382,7 @@ mod tests {
     #[test]
     fn fold_merges_placeholder_structure_without_layers() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let physical = write_file(root, "mod/file.txt");
@@ -420,7 +418,7 @@ mod tests {
     #[test]
     fn fold_is_idempotent_on_refold() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_dir = root.join("mod");
@@ -458,8 +456,8 @@ mod tests {
     #[test]
     fn fold_preserves_unrelated_content() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_x = root.join("mod_x");
@@ -494,8 +492,8 @@ mod tests {
     #[test]
     fn fold_empty_local_tree_changes_nothing() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_x = root.join("mod_x");
@@ -522,8 +520,8 @@ mod tests {
     #[test]
     fn cut_out_reveals_lower_priority_backing() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -558,8 +556,8 @@ mod tests {
     #[test]
     fn cut_out_prunes_husks_preserves_shared_dirs() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -593,7 +591,7 @@ mod tests {
     #[test]
     fn cut_out_removes_root_layer() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_dir = root.join("mod");
@@ -615,8 +613,8 @@ mod tests {
     #[test]
     fn cut_out_never_folded_provider_is_noop() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -646,8 +644,8 @@ mod tests {
     #[test]
     fn cut_out_partial_removes_only_its_paths() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -683,8 +681,8 @@ mod tests {
     #[test]
     fn cut_out_whiteout_unshadows_file() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -715,7 +713,7 @@ mod tests {
     #[test]
     fn fold_cut_refold_cycle_restores_state() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_dir = root.join("mod");
@@ -764,8 +762,8 @@ mod tests {
     #[test]
     fn reorder_flips_winner() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -804,8 +802,8 @@ mod tests {
     #[test]
     fn reorder_repositions_delete_layer() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -850,9 +848,9 @@ mod tests {
     #[test]
     fn reorder_leaves_unrelated_providers_untouched() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
-        let (provider_c, priority_c) = &providers[2];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
+        let (provider_c, priority_c) = (providers[2].0, &providers[2].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -911,8 +909,8 @@ mod tests {
     #[test]
     fn reorder_moves_root_layer() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");
@@ -951,7 +949,7 @@ mod tests {
     #[test]
     fn reorder_is_noop_on_scaffold_placeholders() {
         let providers = new_providers();
-        let (provider, priority) = &providers[0];
+        let (provider, priority) = (providers[0].0, &providers[0].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let physical = write_file(root, "mod/file.txt");
@@ -1000,8 +998,8 @@ mod tests {
     #[test]
     fn reorder_round_trip_restores_state() {
         let providers = new_providers();
-        let (provider_a, priority_a) = &providers[0];
-        let (provider_b, priority_b) = &providers[1];
+        let (provider_a, priority_a) = (providers[0].0, &providers[0].1);
+        let (provider_b, priority_b) = (providers[1].0, &providers[1].1);
         let tmp = tempdir().unwrap();
         let root = Utf8Path::from_path(tmp.path()).unwrap();
         let mod_a = root.join("mod_a");

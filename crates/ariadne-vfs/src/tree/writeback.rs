@@ -12,22 +12,22 @@ use uncased::{AsUncased, Uncased};
 use crate::{
     layer::{Priority, Provider},
     tree::{NodeFlags, NodeId, VirtualTree, components},
-    vfs::{DiskEntry, WHITEOUT_EXT},
+    vfs::{DiskEntry, SharedDiskEntry, WHITEOUT_EXT},
 };
 
 fn no_create_target() -> io::Error {
     io::Error::from(io::ErrorKind::PermissionDenied)
 }
 
-pub struct CreateTarget {
+pub struct CreateTarget<P: Provider> {
     pub node: NodeId,
-    pub provider: Provider,
+    pub provider: P,
     pub priority: Priority,
     pub root: Utf8PathBuf,
     pub depth: usize,
 }
 
-impl CreateTarget {
+impl<P: Provider> CreateTarget<P> {
     pub fn physical_path(&self, path: &str) -> Utf8PathBuf {
         let mut physical = self.root.clone();
         physical.extend(components(path).skip(self.depth));
@@ -35,10 +35,10 @@ impl CreateTarget {
     }
 }
 
-pub fn resolve_create_target(
-    tree: &VirtualTree<Arc<DiskEntry>>,
+pub fn resolve_create_target<P: Provider>(
+    tree: &VirtualTree<P, SharedDiskEntry>,
     path: &str,
-) -> Option<CreateTarget> {
+) -> Option<CreateTarget<P>> {
     let root = tree.find("")?;
     let mut target = tree
         .flags_of(root)
@@ -60,8 +60,10 @@ pub fn resolve_create_target(
     })
 }
 
-pub fn find_create_target_root(tree: &VirtualTree<Arc<DiskEntry>>) -> Option<NodeId> {
-    fn visit(tree: &VirtualTree<Arc<DiskEntry>>, id: NodeId) -> Option<NodeId> {
+pub fn find_create_target_root<P: Provider>(
+    tree: &VirtualTree<P, SharedDiskEntry>,
+) -> Option<NodeId> {
+    fn visit<P: Provider>(tree: &VirtualTree<P, SharedDiskEntry>, id: NodeId) -> Option<NodeId> {
         if tree.flags_of(id).contains(NodeFlags::CREATE_TARGET) {
             return Some(id);
         }
@@ -81,10 +83,10 @@ pub fn remove_whiteout(physical: &Utf8Path) -> io::Result<()> {
     }
 }
 
-pub fn prepare_create_path(
-    tree: &mut VirtualTree<Arc<DiskEntry>>,
+pub fn prepare_create_path<P: Provider>(
+    tree: &mut VirtualTree<P, SharedDiskEntry>,
     path: &str,
-) -> io::Result<(CreateTarget, Utf8PathBuf)> {
+) -> io::Result<(CreateTarget<P>, Utf8PathBuf)> {
     let Some(target) = resolve_create_target(tree, path) else {
         return Err(no_create_target());
     };
@@ -113,7 +115,7 @@ pub fn prepare_create_path(
                     path: physical.clone(),
                 })),
                 NodeFlags::NONE,
-                &target.provider,
+                target.provider,
                 target.priority.clone(),
             );
         }
@@ -122,8 +124,8 @@ pub fn prepare_create_path(
     Ok((target, physical))
 }
 
-pub fn materialize_dir(
-    tree: &mut VirtualTree<Arc<DiskEntry>>,
+pub fn materialize_dir<P: Provider>(
+    tree: &mut VirtualTree<P, SharedDiskEntry>,
     vpath: &str,
 ) -> io::Result<Utf8PathBuf> {
     let Some(target) = resolve_create_target(tree, vpath) else {
@@ -138,28 +140,28 @@ pub fn materialize_dir(
             path: physical.clone(),
         })),
         NodeFlags::NONE,
-        &target.provider,
+        target.provider,
         target.priority,
     );
     Ok(physical)
 }
 
-pub struct CopyUpPlan {
+pub struct CopyUpPlan<P: Provider> {
     pub source: Utf8PathBuf,
 
-    pub target: Option<CopyUpTarget>,
+    pub target: Option<CopyUpTarget<P>>,
 }
 
-pub struct CopyUpTarget {
+pub struct CopyUpTarget<P: Provider> {
     pub physical: Utf8PathBuf,
-    pub provider: Provider,
+    pub provider: P,
     pub priority: Priority,
 }
 
-pub fn plan_copy_up(
-    tree: &VirtualTree<Arc<DiskEntry>>,
+pub fn plan_copy_up<P: Provider>(
+    tree: &VirtualTree<P, SharedDiskEntry>,
     path: &str,
-) -> io::Result<Option<CopyUpPlan>> {
+) -> io::Result<Option<CopyUpPlan<P>>> {
     let Some(node) = tree.find_resolvable(path) else {
         return Err(io::Error::from(io::ErrorKind::NotFound));
     };
@@ -203,12 +205,11 @@ impl std::ops::Deref for SlotInner {
     }
 }
 
-/// A swappable handle to a backing file.
+/// A swappable handle to a backing file. all 3 of the following must hold
 ///
-/// A transfer snapshots the current file handle by cloning the `Arc`
-/// ([`TransferSlot::begin_transfer`]); [`TransferSlot::swap`] replaces the
-/// handle for new transfers, while the retired handle stays alive until the
-/// last in-flight snapshot on it is dropped.
+/// 1. A transfer snapshots the current file handle by cloning the `Arc`
+/// 2. ([`TransferSlot::begin_transfer`]); [`TransferSlot::swap`] replaces the handle for new transfers
+/// 3. the retired handle stays alive until the last in-flight snapshot on it is dropped.
 pub struct TransferSlot(ArcSwap<SlotInner>);
 
 impl TransferSlot {
@@ -294,7 +295,7 @@ impl CopyUpCoordinator {
 mod tests {
     use super::*;
     use crate::{
-        layer::{Priority, Provider},
+        layer::{Priority, ProviderId},
         tree::link::{LinkFlags, link_dir},
     };
     use camino::Utf8Path;
@@ -309,8 +310,8 @@ mod tests {
     fn setup() -> (
         tempfile::TempDir,
         Utf8PathBuf,
-        VirtualTree<Arc<DiskEntry>>,
-        Provider,
+        VirtualTree<ProviderId, SharedDiskEntry>,
+        ProviderId,
         Priority,
     ) {
         let tmp = tempfile::tempdir().unwrap();
@@ -320,8 +321,8 @@ mod tests {
         write_file(&out, "keep.txt");
         write_file(&mod_a, "data/file.txt");
 
-        let provider = Provider("out".into());
-        let mod_provider = Provider("mod".into());
+        let provider = ProviderId::new();
+        let mod_provider = ProviderId::new();
         let prio = Priority::first();
         let mod_prio = prio.before();
 
@@ -331,7 +332,7 @@ mod tests {
             &mod_a,
             "",
             LinkFlags::RECURSIVE,
-            &mod_provider,
+            mod_provider,
             mod_prio.clone(),
         )
         .unwrap();
@@ -340,7 +341,7 @@ mod tests {
             &out,
             "",
             LinkFlags::RECURSIVE | LinkFlags::CREATE_TARGET,
-            &provider,
+            provider,
             prio.clone(),
         )
         .unwrap();
@@ -359,7 +360,7 @@ mod tests {
     #[test]
     fn resolve_create_target_none_without_flag() {
         let mut tree = VirtualTree::new();
-        let provider = Provider("mod".into());
+        let provider = ProviderId::new();
         let tmp = tempfile::tempdir().unwrap();
         let dir = Utf8Path::from_path(tmp.path()).unwrap();
         write_file(dir, "a.txt");
@@ -368,7 +369,7 @@ mod tests {
             dir,
             "",
             LinkFlags::RECURSIVE,
-            &provider,
+            provider,
             Priority::first(),
         )
         .unwrap();
@@ -378,7 +379,7 @@ mod tests {
     #[test]
     fn prepare_create_path_revives_deleted_ancestors_and_removes_whiteouts() {
         let (_tmp, out, mut tree, provider, prio) = setup();
-        tree.push_delete_layer("data/sub", &provider, prio.clone());
+        tree.push_delete_layer("data/sub", provider, prio.clone());
         fs::write(out.join("data.snip"), b"").unwrap();
 
         let (_target, physical) = prepare_create_path(&mut tree, "data/sub/new.txt").unwrap();

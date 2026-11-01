@@ -193,15 +193,15 @@ fn to_timespec(time: Option<TimeOrNow>) -> libc::timespec {
     }
 }
 
-pub struct FuseOverlayFileSystem {
-    tree: SharedVirtualTree,
-    settings: VFSSettings,
+pub struct FuseOverlayFileSystem<P: Provider> {
+    tree: SharedVirtualTree<P>,
+    settings: VFSSettings<P>,
     copies: CopyUpCoordinator,
     inodes: INodeTable,
     handles: RwLock<HandleTable>,
 }
 
-impl FuseOverlayFileSystem {
+impl<P: Provider> FuseOverlayFileSystem<P> {
     fn resolve_attr(&self, vpath: &str) -> Result<(bool, FileAttr), io::Error> {
         let (is_dir, backing) = {
             let tree = self.tree.read();
@@ -218,7 +218,7 @@ impl FuseOverlayFileSystem {
         Ok((is_dir, attr))
     }
 
-    fn notify_writeback(&self, provider: &Provider, path: &str) {
+    fn notify_writeback(&self, provider: P, path: &str) {
         if let Some(events) = &self.settings.writeback_events {
             events.send(provider, path.trim_start_matches('/'));
         }
@@ -232,7 +232,7 @@ impl FuseOverlayFileSystem {
         };
         let physical = writeback::materialize_dir(&mut tree, vpath)?;
         drop(tree);
-        self.notify_writeback(&provider, vpath);
+        self.notify_writeback(provider, vpath);
         Ok(physical)
     }
 
@@ -283,9 +283,9 @@ impl FuseOverlayFileSystem {
         if let Err(e) = fs::File::create(&whiteout) {
             return Err(errno_from(e));
         }
-        tree.push_delete_layer(vpath, &target.provider, target.priority.clone());
+        tree.push_delete_layer(vpath, target.provider, target.priority.clone());
         drop(tree);
-        self.notify_writeback(&target.provider, vpath);
+        self.notify_writeback(target.provider, vpath);
         Ok(())
     }
 
@@ -343,16 +343,16 @@ impl FuseOverlayFileSystem {
                 &dest_physical,
                 dest_vpath,
                 LinkFlags::RECURSIVE | LinkFlags::WHITEOUTS,
-                &target.provider,
+                target.provider,
                 target.priority.clone(),
             ) {
                 return Err(errno_from(e));
             }
-            tree.push_delete_layer(src_vpath, &target.provider, target.priority);
+            tree.push_delete_layer(src_vpath, target.provider, target.priority);
             drop(tree);
 
             self.handles.read().rewrite_paths(src_vpath, dest_vpath);
-            self.notify_writeback(&target.provider, src_vpath);
+            self.notify_writeback(target.provider, src_vpath);
             Ok(())
         } else {
             let open_files = self.handles.read().files_at(src_vpath);
@@ -380,7 +380,7 @@ impl FuseOverlayFileSystem {
                 };
                 (
                     src_backing.path.clone(),
-                    target.provider.clone(),
+                    target.provider,
                     target.priority.clone(),
                     target.physical_path(dest_vpath),
                 )
@@ -405,14 +405,14 @@ impl FuseOverlayFileSystem {
                     path: dest_physical,
                 }),
                 NodeFlags::NONE,
-                &provider,
+                provider,
                 priority.clone(),
             );
-            tree.push_delete_layer(src_vpath, &provider, priority);
+            tree.push_delete_layer(src_vpath, provider, priority);
             drop(tree);
 
             self.handles.read().rewrite_paths(src_vpath, dest_vpath);
-            self.notify_writeback(&provider, src_vpath);
+            self.notify_writeback(provider, src_vpath);
             Ok(())
         }
     }
@@ -463,7 +463,7 @@ impl FuseOverlayFileSystem {
                             path: target.physical.clone(),
                         }),
                         NodeFlags::NONE,
-                        &target.provider,
+                        target.provider,
                         target.priority.clone(),
                     );
                     Ok(target.physical)
@@ -479,7 +479,7 @@ impl FuseOverlayFileSystem {
                 scopeguard::ScopeGuard::into_inner(guard);
 
                 if result.is_ok() {
-                    self.notify_writeback(&target.provider, path);
+                    self.notify_writeback(target.provider, path);
                 }
                 result.map(Some)
             }
@@ -496,7 +496,7 @@ impl FuseOverlayFileSystem {
         Ok(())
     }
 
-    fn prepare_create_path(&self, vpath: &str) -> Result<(CreateTarget, Utf8PathBuf), Errno> {
+    fn prepare_create_path(&self, vpath: &str) -> Result<(CreateTarget<P>, Utf8PathBuf), Errno> {
         let mut tree = self.tree.write();
         if tree.find_resolvable(vpath).is_some() {
             return Err(Errno::EEXIST);
@@ -557,7 +557,7 @@ impl FuseOverlayFileSystem {
             }
             .into(),
             NodeFlags::NONE,
-            &target.provider,
+            target.provider,
             target.priority,
         );
         let Some((_, genr)) = self.inodes.add_leaf(parent.0, name) else {
@@ -579,12 +579,12 @@ impl FuseOverlayFileSystem {
             file: TransferSlot::new(file, physical),
             access,
         };
-        self.notify_writeback(&target.provider, vpath.as_str());
+        self.notify_writeback(target.provider, vpath.as_str());
         Ok((attr, Generation(genr), handle))
     }
 }
 
-impl Filesystem for FuseOverlayFileSystem {
+impl<P: Provider> Filesystem for FuseOverlayFileSystem<P> {
     fn lookup(
         &self,
         _req: &fuser::Request,
@@ -1024,7 +1024,7 @@ impl Filesystem for FuseOverlayFileSystem {
                 .into(),
             ),
             NodeFlags::NONE,
-            &target.provider,
+            target.provider,
             target.priority,
         );
 
@@ -1050,7 +1050,7 @@ impl Filesystem for FuseOverlayFileSystem {
                 return;
             }
         };
-        self.notify_writeback(&target.provider, vpath.as_str());
+        self.notify_writeback(target.provider, vpath.as_str());
         reply.entry(&TTL, &attr, Generation(genr));
     }
 
@@ -1393,7 +1393,7 @@ impl Filesystem for FuseOverlayFileSystem {
 mod tests {
     use super::*;
     use ariadne_vfs::{
-        layer::{Priority, Provider},
+        layer::{Priority, ProviderId},
         tree::{
             VirtualTree,
             link::{LinkFlags, link_dir, link_file},
@@ -1404,10 +1404,11 @@ mod tests {
     struct Fixture {
         _tmp: tempfile::TempDir,
         overwrite_dir: Utf8PathBuf,
+        overwrite_provider: ProviderId,
         mod_a_dir: Utf8PathBuf,
         mod_b_dir: Utf8PathBuf,
-        fs: FuseOverlayFileSystem,
-        tree: SharedVirtualTree,
+        fs: FuseOverlayFileSystem<ProviderId>,
+        tree: SharedVirtualTree<ProviderId>,
     }
 
     fn write_file(dir: &Utf8Path, rel: &str, content: &str) {
@@ -1432,15 +1433,10 @@ mod tests {
         write_file(&mod_b, "textures/armor.dds", "modB-armor");
         write_file(&mod_b, "scripts/deep/only.txt", "modB-script");
 
-        let providers: Vec<Provider> = ["base", "modA", "modB", "overwrite"]
-            .into_iter()
-            .map(|p| Provider(p.into()))
-            .collect();
-
-        let mut prios = Vec::new();
+        let mut providers = Vec::new();
         let mut prio = Priority::first();
-        for _ in &providers {
-            prios.push(prio.clone());
+        for _ in 0..4 {
+            providers.push((ProviderId::new(), prio.clone()));
             prio = prio.after();
         }
 
@@ -1451,8 +1447,8 @@ mod tests {
                 dir,
                 "",
                 LinkFlags::RECURSIVE,
-                &providers[i],
-                prios[i].clone(),
+                providers[i].0,
+                providers[i].1.clone(),
             )
             .unwrap();
         }
@@ -1461,16 +1457,16 @@ mod tests {
             &overwrite,
             "",
             LinkFlags::RECURSIVE | LinkFlags::CREATE_TARGET | LinkFlags::WHITEOUTS,
-            &providers[3],
-            prios[3].clone(),
+            providers[3].0,
+            providers[3].1.clone(),
         )
         .unwrap();
         link_file(
             &mut tree,
             &mod_b.join("scripts/deep/only.txt"),
             "virtual/deep/only.txt",
-            &providers[2],
-            prios[2].clone(),
+            providers[2].0,
+            providers[2].1.clone(),
         );
 
         let tree = Arc::new(RwLock::new(tree));
@@ -1494,6 +1490,7 @@ mod tests {
         Fixture {
             _tmp: tmp,
             overwrite_dir: overwrite,
+            overwrite_provider: providers[3].0,
             mod_a_dir: mod_a,
             mod_b_dir: mod_b,
             fs,
@@ -1838,7 +1835,7 @@ mod tests {
                 "meshes/sword.nif"
             ]
         );
-        assert!(events.iter().all(|e| e.provider.0.as_ref() == "overwrite"));
+        assert!(events.iter().all(|e| e.provider == fx.overwrite_provider));
     }
 
     #[test]
