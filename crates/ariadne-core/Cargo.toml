@@ -28,7 +28,7 @@ chrono.workspace = true
 versions.workspace = true
 nameof.workspace = true
 redb = "4.4.0"
-bitcode = { version = "0.6.9", features = ["serde"] }
+cbor4ii = { version = "1.2.4", features = ["use_std","serde1"] }
 bytes = "1.12.1"
 futures-util = { version = "0.3.31", features = ["sink"] }
 parking_lot = "0.12.5"

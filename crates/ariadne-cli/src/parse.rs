@@ -14,6 +14,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: NexusCommands,
     },
+
     Ping,
     Download {
         #[arg(long)]
@@ -28,6 +29,14 @@ pub enum Commands {
     Undo,
     Redo,
     Reconcile,
+}
+
+#[derive(Subcommand)]
+pub enum GameCommands {}
+
+#[derive(Subcommand)]
+pub enum InstanceCommands {
+    New { name: String },
 }
 
 #[derive(Subcommand)]

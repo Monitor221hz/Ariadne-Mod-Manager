@@ -1,6 +1,7 @@
+use cbor4ii::serde::{DecodeError, EncodeError};
 use redb::{Database, ReadableDatabase, TableDefinition, TypeName};
 use serde::{Deserialize, Serialize};
-use std::borrow::Borrow;
+use std::{borrow::Borrow, collections::TryReserveError, convert::Infallible};
 use thiserror::Error;
 
 use crate::manager::mods::{Instance, ModContainer, ModId};
@@ -52,20 +53,22 @@ pub enum DatabaseError {
     Transaction(#[from] redb::TransactionError),
     #[error("table: {0}")]
     Table(#[from] redb::TableError),
-    #[error("bitcode: {0}")]
-    Bitcode(#[from] bitcode::Error),
+    #[error("cbor encode: {0}")]
+    CborEncode(#[from] EncodeError<TryReserveError>),
+    #[error("cbor decode: {0}")]
+    CborDecode(#[from] DecodeError<Infallible>),
     #[error("storage: {0}")]
     Storage(#[from] redb::StorageError),
     #[error("commit: {0}")]
     Commit(#[from] redb::CommitError),
 }
 
-fn encode<T: Serialize>(obj: &T) -> Result<Vec<u8>, bitcode::Error> {
-    Ok(bitcode::serialize(obj)?)
+fn encode<T: Serialize>(obj: &T) -> Result<Vec<u8>, EncodeError<TryReserveError>> {
+    cbor4ii::serde::to_vec(Vec::new(), obj)
 }
 
-fn decode<T: for<'a> Deserialize<'a>>(data: &[u8]) -> Result<T, bitcode::Error> {
-    Ok(bitcode::deserialize(data)?)
+fn decode<T: for<'a> Deserialize<'a>>(data: &[u8]) -> Result<T, DecodeError<Infallible>> {
+    cbor4ii::serde::from_slice(&data)
 }
 
 impl BlobDatabase {
