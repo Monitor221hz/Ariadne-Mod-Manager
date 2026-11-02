@@ -1,3 +1,4 @@
+use ariadne_downloads::types::DownloadId;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -13,9 +14,9 @@ pub enum Command {
     RegisterNxm,
     UnregisterNxm,
     DiagNxm,
-    // modlist Enable, Disable, Reorder, AssignGroup,
-    // job-spawning ResolveNxm, InstallArchive, ...
-    // deployment  Deploy, PreviewDeployment, SetMountActive, ...
+    Download { source: String }, // modlist Enable, Disable, Reorder, AssignGroup,
+                                 // job-spawning ResolveNxm, InstallArchive, ...
+                                 // deployment  Deploy, PreviewDeployment, SetMountActive, ...
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,4 +30,5 @@ pub enum Outcome {
     Failed(String),
     LoginPending(Url),
     Report(String),
+    DownloadAccepted(DownloadId),
 }

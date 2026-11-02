@@ -1,11 +1,17 @@
 // owns all state, mutates only through execute!
 
 use std::collections::VecDeque;
-use std::env;
+
+use std::str::FromStr;
+
+use ariadne_downloads::manager::{DownloadManager, ManagerOptions};
+use ariadne_downloads::queue::{DownloadQueue, QueueOptions};
 
 use ariadne_nexus::NexusError;
-use ariadne_nexus::registration::{NxmRegistration, NxmRegistrationOptions};
-use camino::Utf8PathBuf;
+use ariadne_nexus::registration::NxmRegistration;
+use ariadne_protocol::link::nxm::NxmLink;
+
+use tokio::runtime::Handle;
 
 use crate::command::{Command, Outcome};
 use crate::event::{AccountSnapshot, Event, Snapshot};
@@ -14,6 +20,7 @@ use crate::jobs::{TaskCompletion, TaskSender};
 use self::login::{LoginManager, NexusLoginState};
 
 pub mod login;
+pub mod mods;
 
 const HISTORY_CAP: usize = 100;
 
@@ -28,6 +35,7 @@ pub struct ModManager {
     undo: VecDeque<State>,
     redo: VecDeque<State>,
     login: LoginManager,
+    downloads: DownloadQueue,
     tasks: TaskSender,
 }
 
@@ -47,6 +55,11 @@ impl ModManager {
             undo: VecDeque::new(),
             redo: VecDeque::new(),
             login,
+            downloads: DownloadQueue::new(
+                &Handle::current(),
+                DownloadManager::new(ManagerOptions::default()).into(),
+                QueueOptions::default(),
+            ),
             tasks: report_tx,
         }
     }
@@ -90,6 +103,19 @@ impl ModManager {
                 };
                 let outcome = Outcome::Report(reg.diagnostic_report());
                 (outcome, vec![])
+            }
+            Command::Download { source } => {
+                let Ok(nxm) = NxmLink::from_str(&source) else {
+                    return (Outcome::Failed("Could not parse nxm.".into()), vec![]);
+                };
+                let NxmLink::Mod { .. } = nxm else {
+                    return (
+                        Outcome::Failed("Collections are not supported yet.".into()),
+                        vec![],
+                    );
+                };
+
+                todo!()
             } //   let state = self.begin_model_mutation();
               //   ...mutate state stuff...
               //   vec![...fine-grained events...]

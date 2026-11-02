@@ -295,9 +295,7 @@ mod tests {
         let mut login = NexusLogin::with_service(&service);
         let key = SecretString::from("fresh-key".to_owned());
 
-        let effect = login
-            .finish(SsoOutcome::Authorized(key.clone()))
-            .await;
+        let effect = login.finish(SsoOutcome::Authorized(key.clone())).await;
 
         match &effect.state {
             Some(NexusLoginState::Validated(acc)) => {
@@ -383,4 +381,3 @@ mod tests {
         set_api_base_override(None);
     }
 }
-

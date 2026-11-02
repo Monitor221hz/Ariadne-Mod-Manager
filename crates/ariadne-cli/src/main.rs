@@ -46,7 +46,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 nxm_report(&scope, &state_dir).await?
             }
         },
-        Commands::Download { resource } => {}
+        Commands::Download {
+            resource,
+            nxm,
+            modl,
+        } => {}
     }
     Ok(())
 }

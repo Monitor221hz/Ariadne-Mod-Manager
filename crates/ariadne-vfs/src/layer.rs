@@ -39,6 +39,12 @@ pub struct Priority {
     index: Arc<FractionalIndex>,
 }
 
+impl Hash for Priority {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.index.as_bytes().hash(state);
+    }
+}
+
 impl From<Arc<FractionalIndex>> for Priority {
     fn from(value: Arc<FractionalIndex>) -> Self {
         Priority { index: value }

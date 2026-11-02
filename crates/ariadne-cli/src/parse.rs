@@ -16,6 +16,12 @@ pub enum Commands {
     },
     Ping,
     Download {
+        #[arg(long)]
+        nxm: bool,
+
+        #[arg(long)]
+        modl: bool,
+
         resource: String,
     },
     Shutdown,

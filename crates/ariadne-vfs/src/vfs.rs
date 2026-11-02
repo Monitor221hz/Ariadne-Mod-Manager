@@ -121,7 +121,7 @@ pub enum UnmountError {} // to-do
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountError {} // to-do
 
-pub type SharedVirtualTree<P: Provider> = Arc<RwLock<VirtualTree<P, SharedDiskEntry>>>;
+pub type SharedVirtualTree<P> = Arc<RwLock<VirtualTree<P, SharedDiskEntry>>>;
 
 pub trait VirtualFileSystem<P: Provider>: Sized {
     fn mount(

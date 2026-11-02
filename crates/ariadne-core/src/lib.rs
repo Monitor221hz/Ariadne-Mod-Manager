@@ -1,6 +1,7 @@
 pub mod claim;
 pub mod client;
 pub mod command;
+pub mod db;
 pub mod dirs;
 pub mod driver;
 pub mod event;
@@ -31,3 +32,5 @@ pub use dirs::{default_scope, default_state_dir};
 pub use driver::{Conduit, Driver, DriverError};
 pub use event::{Event, PROTOCOL_VERSION, Snapshot};
 pub use manager::ModManager;
+
+pub mod util;
