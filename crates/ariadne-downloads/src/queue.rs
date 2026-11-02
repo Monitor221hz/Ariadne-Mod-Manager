@@ -11,13 +11,13 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::manager::DownloadManager;
-use crate::types::{Download, DownloadProgress, DownloadRequest, JobId, Status};
+use crate::types::{Download, DownloadId, DownloadProgress, DownloadRequest, Status};
 
 #[derive(Debug, Clone)]
 pub struct QueueOptions {
     pub max_parallel_jobs: usize,
     pub job_channel_cap: usize,
-    pub event_channel_cap: usize,
+    pub report_channel_cap: usize,
 }
 
 impl Default for QueueOptions {
@@ -25,13 +25,13 @@ impl Default for QueueOptions {
         Self {
             max_parallel_jobs: 3,
             job_channel_cap: 64,
-            event_channel_cap: 256,
+            report_channel_cap: 256,
         }
     }
 }
 
 #[derive(Debug, Clone)]
-pub enum QueueEvent {
+pub enum QueueReport {
     Queued(Download),
     Started(Download),
     Progress(DownloadProgress),
@@ -57,31 +57,31 @@ struct QueuedJob {
 struct Worker {
     runtime: Handle,
     manager: Arc<DownloadManager>,
-    jobs: Arc<Mutex<HashMap<JobId, Download>>>,
-    events: broadcast::Sender<QueueEvent>,
+    jobs: Arc<Mutex<HashMap<DownloadId, Download>>>,
+    reports: broadcast::Sender<QueueReport>,
 }
 
 pub struct DownloadQueue {
     enqueue_tx: Option<mpsc::Sender<QueuedJob>>,
     pipeline: Option<JoinHandle<Result<(), tokio::task::JoinError>>>,
     drain: Option<JoinHandle<()>>,
-    jobs: Arc<Mutex<HashMap<JobId, Download>>>,
-    tokens: Arc<Mutex<HashMap<JobId, CancellationToken>>>,
-    events: broadcast::Sender<QueueEvent>,
+    jobs: Arc<Mutex<HashMap<DownloadId, Download>>>,
+    tokens: Arc<Mutex<HashMap<DownloadId, CancellationToken>>>,
+    reports: broadcast::Sender<QueueReport>,
 }
 
 impl DownloadQueue {
     pub fn new(runtime: &Handle, manager: Arc<DownloadManager>, options: QueueOptions) -> Self {
         let (jtx, jrx) = mpsc::channel::<QueuedJob>(options.job_channel_cap);
-        let jobs: Arc<Mutex<HashMap<JobId, Download>>> = Mutex::new(HashMap::new()).into();
-        let tokens: Arc<Mutex<HashMap<JobId, CancellationToken>>> =
+        let jobs: Arc<Mutex<HashMap<DownloadId, Download>>> = Mutex::new(HashMap::new()).into();
+        let tokens: Arc<Mutex<HashMap<DownloadId, CancellationToken>>> =
             Mutex::new(HashMap::new()).into();
-        let (etx, _) = broadcast::channel::<QueueEvent>(options.event_channel_cap);
+        let (etx, _) = broadcast::channel::<QueueReport>(options.report_channel_cap);
         let state = Worker {
             runtime: runtime.clone(),
             manager,
             jobs: jobs.clone(),
-            events: etx.clone(),
+            reports: etx.clone(),
         };
         let worker = move |job: QueuedJob| {
             let state = state.clone();
@@ -105,11 +105,11 @@ impl DownloadQueue {
             drain: Some(drain),
             jobs,
             tokens,
-            events: etx,
+            reports: etx,
         }
     }
 
-    pub fn enqueue(&self, request: DownloadRequest) -> Result<JobId, EnqueueError> {
+    pub fn enqueue(&self, request: DownloadRequest) -> Result<DownloadId, EnqueueError> {
         let id = request.id;
         let cancel = CancellationToken::new();
         self.tokens.lock().insert(id, cancel.clone());
@@ -132,11 +132,11 @@ impl DownloadQueue {
             self.jobs.lock().remove(&id);
             return result;
         }
-        let _ = self.events.send(QueueEvent::Queued(download));
+        let _ = self.reports.send(QueueReport::Queued(download));
         result
     }
 
-    pub fn cancel(&self, id: JobId) -> bool {
+    pub fn cancel(&self, id: DownloadId) -> bool {
         match self.tokens.lock().get(&id) {
             None => false,
             Some(j) => {
@@ -157,8 +157,8 @@ impl DownloadQueue {
         vec
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<QueueEvent> {
-        self.events.subscribe()
+    pub fn subscribe(&self) -> broadcast::Receiver<QueueReport> {
+        self.reports.subscribe()
     }
 
     pub async fn shutdown(mut self) {
@@ -174,12 +174,12 @@ impl DownloadQueue {
 
     async fn drain_finished(
         mut finished_rx: mpsc::Receiver<Download>,
-        tokens: Arc<Mutex<HashMap<JobId, CancellationToken>>>,
-        events: broadcast::Sender<QueueEvent>,
+        tokens: Arc<Mutex<HashMap<DownloadId, CancellationToken>>>,
+        reports: broadcast::Sender<QueueReport>,
     ) {
         while let Some(download) = finished_rx.recv().await {
             tokens.lock().remove(&download.request.id);
-            let _ = events.send(QueueEvent::Completed(download));
+            let _ = reports.send(QueueReport::Completed(download));
         }
     }
 }
@@ -196,12 +196,12 @@ impl Worker {
             download.status = Status::Running;
         }
         let (progress_tx, mut progress_rx) = watch::channel(DownloadProgress::new(id));
-        let _ = self.events.send(QueueEvent::Started(download));
-        let events = self.events;
+        let _ = self.reports.send(QueueReport::Started(download));
+        let reports = self.reports;
         let _ = self.runtime.spawn(async move {
             loop {
                 let _ = match progress_rx.changed().await {
-                    Ok(_) => events.send(QueueEvent::Progress(*progress_rx.borrow_and_update())),
+                    Ok(_) => reports.send(QueueReport::Progress(*progress_rx.borrow_and_update())),
                     Err(_) => break,
                 };
             }
@@ -233,7 +233,7 @@ impl Drop for DownloadQueue {
 mod tests {
     use super::*;
     use crate::manager::ManagerOptions;
-    use crate::types::{JobId, Status};
+    use crate::types::{DownloadId, Status};
     use camino::Utf8Path;
     use reqwest::Url;
     use std::collections::HashSet;
@@ -393,25 +393,25 @@ mod tests {
         .expect("timed out waiting for condition");
     }
 
-    async fn next_event(rx: &mut broadcast::Receiver<QueueEvent>) -> QueueEvent {
+    async fn next_report(rx: &mut broadcast::Receiver<QueueReport>) -> QueueReport {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match rx.recv().await {
-                    Ok(event) => break event,
+                    Ok(report) => break report,
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => {
-                        panic!("queue event channel closed")
+                        panic!("queue report channel closed")
                     }
                 }
             }
         })
         .await
-        .expect("timed out waiting for queue event")
+        .expect("timed out waiting for queue report")
     }
 
-    async fn wait_completed(rx: &mut broadcast::Receiver<QueueEvent>, id: JobId) -> Download {
+    async fn wait_completed(rx: &mut broadcast::Receiver<QueueReport>, id: DownloadId) -> Download {
         loop {
-            if let QueueEvent::Completed(download) = next_event(rx).await
+            if let QueueReport::Completed(download) = next_report(rx).await
                 && download.request.id == id
             {
                 return download;
@@ -426,11 +426,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let manager = Arc::new(DownloadManager::new(ManagerOptions::default()));
         let queue = DownloadQueue::new(&Handle::current(), manager, QueueOptions::default());
-        let mut events = queue.subscribe();
+        let mut reports = queue.subscribe();
 
         let id = queue.enqueue(request(&server, &dir, "mod.zip")).unwrap();
 
-        let download = wait_completed(&mut events, id).await;
+        let download = wait_completed(&mut reports, id).await;
         assert_eq!(download.status, Status::Completed);
         assert_eq!(
             std::fs::read(download.request.dest.as_std_path()).unwrap(),
@@ -445,7 +445,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let manager = Arc::new(DownloadManager::new(ManagerOptions::default()));
         let queue = DownloadQueue::new(&Handle::current(), manager, QueueOptions::default());
-        let mut events = queue.subscribe();
+        let mut reports = queue.subscribe();
 
         let mut ids = Vec::new();
         for i in 0..5 {
@@ -465,9 +465,9 @@ mod tests {
         );
 
         server.release_all();
-        let mut remaining: HashSet<JobId> = ids.into_iter().collect();
+        let mut remaining: HashSet<DownloadId> = ids.into_iter().collect();
         while !remaining.is_empty() {
-            if let QueueEvent::Completed(d) = next_event(&mut events).await {
+            if let QueueReport::Completed(d) = next_report(&mut reports).await {
                 assert_eq!(d.status, Status::Completed);
                 remaining.remove(&d.request.id);
             }
@@ -480,7 +480,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let manager = Arc::new(DownloadManager::new(ManagerOptions::default()));
         let queue = DownloadQueue::new(&Handle::current(), manager, QueueOptions::default());
-        let mut events = queue.subscribe();
+        let mut reports = queue.subscribe();
 
         let mut ids = Vec::new();
         for i in 0..5 {
@@ -503,9 +503,9 @@ mod tests {
         assert_eq!(second, ["/job0", "/job1", "/job2", "/job3"]);
 
         server.release_all();
-        let mut remaining: HashSet<JobId> = ids.into_iter().collect();
+        let mut remaining: HashSet<DownloadId> = ids.into_iter().collect();
         while !remaining.is_empty() {
-            if let QueueEvent::Completed(d) = next_event(&mut events).await {
+            if let QueueReport::Completed(d) = next_report(&mut reports).await {
                 remaining.remove(&d.request.id);
             }
         }
@@ -518,23 +518,23 @@ mod tests {
         let dir = tempdir().unwrap();
         let manager = Arc::new(DownloadManager::new(ManagerOptions::default()));
         let queue = DownloadQueue::new(&Handle::current(), manager, QueueOptions::default());
-        let mut events = queue.subscribe();
+        let mut reports = queue.subscribe();
 
         let id = queue.enqueue(request(&server, &dir, "big.bin")).unwrap();
 
-        let mut progress_events = 0u32;
+        let mut progress_reports = 0u32;
         let download = loop {
-            match next_event(&mut events).await {
-                QueueEvent::Progress(p) if p.id == id => {
+            match next_report(&mut reports).await {
+                QueueReport::Progress(p) if p.id == id => {
                     assert!(p.received_bytes <= p.total_bytes);
-                    progress_events += 1;
+                    progress_reports += 1;
                 }
-                QueueEvent::Completed(d) if d.request.id == id => break d,
+                QueueReport::Completed(d) if d.request.id == id => break d,
                 _ => {}
             }
         };
         assert_eq!(download.status, Status::Completed);
-        assert!(progress_events > 0, "expected forwarded progress events");
+        assert!(progress_reports > 0, "expected forwarded progress reports");
         assert_eq!(
             std::fs::read(download.request.dest.as_std_path()).unwrap(),
             body
@@ -554,7 +554,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut events = queue.subscribe();
+        let mut reports = queue.subscribe();
 
         let id_a = queue.enqueue(request(&server, &dir, "blocked")).unwrap();
         wait_until(|| server.started_count() == 1).await;
@@ -564,10 +564,10 @@ mod tests {
 
         server.release_all();
         assert_eq!(
-            wait_completed(&mut events, id_a).await.status,
+            wait_completed(&mut reports, id_a).await.status,
             Status::Completed
         );
-        let b = wait_completed(&mut events, id_b).await;
+        let b = wait_completed(&mut reports, id_b).await;
         assert_eq!(b.status, Status::Cancelled);
         assert!(
             !server.started_paths().contains(&"/queued".to_owned()),
@@ -581,7 +581,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let manager = Arc::new(DownloadManager::new(ManagerOptions::default()));
         let queue = DownloadQueue::new(&Handle::current(), manager, QueueOptions::default());
-        let mut events = queue.subscribe();
+        let mut reports = queue.subscribe();
 
         let req = request(&server, &dir, "running");
         let dest = req.dest.clone();
@@ -590,7 +590,7 @@ mod tests {
         wait_until(|| server.started_count() == 1).await;
 
         assert!(queue.cancel(id));
-        let download = wait_completed(&mut events, id).await;
+        let download = wait_completed(&mut reports, id).await;
         assert_eq!(download.status, Status::Cancelled);
         assert!(!dest.exists(), "manager deletes partial files");
 
@@ -601,6 +601,6 @@ mod tests {
     async fn cancel_unknown_id_returns_false() {
         let manager = Arc::new(DownloadManager::new(ManagerOptions::default()));
         let queue = DownloadQueue::new(&Handle::current(), manager, QueueOptions::default());
-        assert!(!queue.cancel(JobId::new()));
+        assert!(!queue.cancel(DownloadId::new()));
     }
 }

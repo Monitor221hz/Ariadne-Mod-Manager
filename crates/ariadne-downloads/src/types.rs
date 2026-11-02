@@ -2,33 +2,34 @@ use camino::Utf8PathBuf;
 use hex::FromHexError;
 use md5::{Digest, Md5, digest::DynDigest};
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::time::SystemTime;
 use thiserror::Error;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HashAlgorithm {
     Md5,
     Sha256,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub struct JobId(Uuid);
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DownloadId(Uuid);
 
-impl JobId {
+impl DownloadId {
     pub fn new() -> Self {
-        JobId(Uuid::new_v4())
+        DownloadId(Uuid::new_v4())
     }
 }
 
-impl Default for JobId {
+impl Default for DownloadId {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Checksum {
     pub expected: Vec<u8>,
     pub func: HashAlgorithm,
@@ -49,9 +50,9 @@ impl Checksum {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadRequest {
-    pub id: JobId,
+    pub id: DownloadId,
     pub name: String,
     pub source: Url,
     pub dest: Utf8PathBuf,
@@ -62,7 +63,7 @@ pub struct DownloadRequest {
 impl DownloadRequest {
     pub fn new(name: String, source: Url, dest: Utf8PathBuf) -> Self {
         DownloadRequest {
-            id: JobId::new(),
+            id: DownloadId::new(),
             name,
             source,
             dest,
@@ -78,7 +79,7 @@ impl DownloadRequest {
         hash: HashAlgorithm,
     ) -> Result<Self, FromHexError> {
         Ok(DownloadRequest {
-            id: JobId::new(),
+            id: DownloadId::new(),
             name,
             source,
             dest,
@@ -88,7 +89,7 @@ impl DownloadRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Queued,
     Running,
@@ -98,9 +99,9 @@ pub enum Status {
     IntegrityMismatch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DownloadProgress {
-    pub id: JobId,
+    pub id: DownloadId,
     pub received_bytes: u64,
     pub total_bytes: u64,
     pub bps: f64,
@@ -108,7 +109,7 @@ pub struct DownloadProgress {
 }
 
 impl DownloadProgress {
-    pub fn new(id: JobId) -> Self {
+    pub fn new(id: DownloadId) -> Self {
         DownloadProgress {
             id,
             received_bytes: 0,
@@ -119,7 +120,7 @@ impl DownloadProgress {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Download {
     pub request: DownloadRequest,
     pub received_bytes: u64,
@@ -184,7 +185,7 @@ impl Download {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Artifact {
     pub source: Url,
     pub file: Utf8PathBuf,
