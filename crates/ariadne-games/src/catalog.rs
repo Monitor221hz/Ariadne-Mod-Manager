@@ -85,25 +85,30 @@ mod tests {
 
     use indexmap::IndexMap;
 
+    use uncased::Uncased;
+
     use crate::{
         catalog::GameCatalog,
-        config::{GamePath, SupportedGame},
+        config::{Configuration, GamePath, SupportedGame},
         location::VendorId,
     };
     fn test_game(id: u32, name: &str) -> (u32, SupportedGame) {
+        let windows_config = Configuration {
+            root: GamePath {
+                path: Utf8PathBuf::new(),
+                patterns: vec![],
+            },
+            deploy_paths: IndexMap::new(),
+            install_paths: IndexMap::new(),
+            launch_targets: vec![],
+            load_order_builder: None,
+        };
         (
             id,
             SupportedGame {
                 name: name.to_string(),
                 protocol_ids: IndexMap::new(),
-                root: GamePath {
-                    path: Utf8PathBuf::new(),
-                    patterns: vec![],
-                },
-                deploy_paths: IndexMap::new(),
-                install_paths: IndexMap::new(),
-                launch_targets: vec![],
-                load_order_builder: None,
+                platforms: IndexMap::from([(Uncased::from("windows"), windows_config)]),
             },
         )
     }

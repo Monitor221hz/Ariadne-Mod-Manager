@@ -1,6 +1,7 @@
 use camino::{Utf8Path, Utf8PathBuf};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use uncased::Uncased;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Executable {
@@ -21,9 +22,7 @@ impl GamePath {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct SupportedGame {
-    pub name: String,
-    pub protocol_ids: IndexMap<String, String>,
+pub struct Configuration {
     pub root: GamePath,
     pub deploy_paths: IndexMap<String, GamePath>,
     pub install_paths: IndexMap<String, GamePath>,
@@ -31,9 +30,17 @@ pub struct SupportedGame {
     pub load_order_builder: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SupportedGame {
+    pub name: String,
+    pub protocol_ids: IndexMap<String, String>,
+    pub platforms: IndexMap<Uncased<'static>, Configuration>,
+}
+
 #[cfg(test)]
 mod tests {
     use camino::Utf8PathBuf;
+    use uncased::Uncased;
 
     use crate::config::SupportedGame;
 
@@ -50,13 +57,23 @@ mod tests {
             game.protocol_ids.get("modl").expect("modl id not found"),
             "skyrimse"
         );
-        let data = game.install_paths.get("Data").expect("Data target missing");
+        let windows = game
+            .platforms
+            .get(&Uncased::from("Windows"))
+            .expect("windows platform missing");
+        let data = windows
+            .install_paths
+            .get("Data")
+            .expect("Data target missing");
         assert_eq!(data.path, Utf8PathBuf::from("Data"));
         assert_eq!(data.patterns, ["*.esp", "*.bsa"]);
-        assert_eq!(game.launch_targets, ["skse64_loader.exe", "SkyrimSE.exe"]);
+        assert_eq!(
+            windows.launch_targets,
+            ["skse64_loader.exe", "SkyrimSE.exe"]
+        );
 
-        assert!(game.deploy_paths.contains_key("appData"));
-        assert_eq!(game.load_order_builder.as_deref(), Some("skyrimse"));
+        assert!(windows.deploy_paths.contains_key("appData"));
+        assert_eq!(windows.load_order_builder.as_deref(), Some("skyrimse"));
     }
 
     #[test]
@@ -70,18 +87,22 @@ mod tests {
     const SAMPLE: &str = r#"{
         "name": "Skyrim Special Edition",
         "protocol_ids": { "nxm": "skyrimspecialedition", "modl": "skyrimse" },
-        "root": { "path": "", "patterns": [] },
-        "deploy_paths": {
-            "appData": {
-                "path": "%LOCALAPPDATA%\\Skyrim Special Edition",
-                "patterns": []
+        "platforms": {
+            "windows": {
+                "root": { "path": "", "patterns": [] },
+                "deploy_paths": {
+                    "appData": {
+                        "path": "%LOCALAPPDATA%\\Skyrim Special Edition",
+                        "patterns": []
+                    }
+                },
+                "install_paths": {
+                    "Data": { "path": "Data", "patterns": ["*.esp", "*.bsa"] },
+                    "Root": { "path": "", "patterns": ["skse64*.dll"] }
+                },
+                "launch_targets": ["skse64_loader.exe", "SkyrimSE.exe"],
+                "load_order_builder": "skyrimse"
             }
-        },
-        "install_paths": {
-            "Data": { "path": "Data", "patterns": ["*.esp", "*.bsa"] },
-            "Root": { "path": "", "patterns": ["skse64*.dll"] }
-        },
-        "launch_targets": ["skse64_loader.exe", "SkyrimSE.exe"],
-        "load_order_builder": "skyrimse"
+        }
     }"#;
 }
