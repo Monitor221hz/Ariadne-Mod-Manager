@@ -1,4 +1,5 @@
 use ariadne_downloads::types::DownloadId;
+use ariadne_games::location::VendorId;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -14,6 +15,10 @@ pub enum Command {
     RegisterNxm,
     UnregisterNxm,
     DiagNxm,
+    LoadGameCatalog,
+    DetectGames,
+    AddInstance { name: String, vendor: VendorId },
+    SelectInstance { name: String },
     Download { source: String }, // modlist Enable, Disable, Reorder, AssignGroup,
                                  // job-spawning ResolveNxm, InstallArchive, ...
                                  // deployment  Deploy, PreviewDeployment, SetMountActive, ...

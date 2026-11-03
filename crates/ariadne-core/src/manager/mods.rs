@@ -134,7 +134,7 @@ pub enum Entry {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct List {
     pub registry: IndexSet<ModId>,
     pub order: Vec<Entry>,
@@ -148,7 +148,7 @@ pub struct Instance {
     pub active_profile: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InstanceManager {
     pub instances: IndexMap<String, Instance>,
     pub active_instance: String,

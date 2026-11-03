@@ -6,3 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+ariadne-core.workspace = true
+freya = "0.4.3"
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }

@@ -2,22 +2,32 @@
 
 use std::collections::VecDeque;
 
+use std::env;
 use std::str::FromStr;
 
 use ariadne_downloads::manager::{DownloadManager, ManagerOptions};
 use ariadne_downloads::queue::{DownloadQueue, QueueOptions};
 
+use ariadne_games::catalog::GameCatalog;
 use ariadne_nexus::NexusError;
 use ariadne_nexus::registration::NxmRegistration;
 use ariadne_protocol::link::nxm::NxmLink;
 
+use camino::Utf8PathBuf;
+use indexmap::IndexMap;
 use tokio::runtime::Handle;
+use tokio::task;
 
 use crate::command::{Command, Outcome};
-use crate::event::{AccountSnapshot, Event, Snapshot};
+use crate::db::BlobDatabase;
+use crate::dirs;
+use crate::event::{
+    AccountSnapshot, DetectedGame, Event, InstancesEvent, InstancesSnapshot, Snapshot,
+};
 use crate::jobs::{TaskCompletion, TaskSender};
 
 use self::login::{LoginManager, NexusLoginState};
+use self::mods::InstanceManager;
 
 pub mod login;
 pub mod mods;
@@ -37,14 +47,49 @@ pub struct ModManager {
     login: LoginManager,
     downloads: DownloadQueue,
     tasks: TaskSender,
+    db: BlobDatabase,
+    catalog: GameCatalog,
+    detected: Vec<DetectedGame>,
+    instances: InstanceManager,
 }
 
 impl ModManager {
     pub fn new(report_tx: TaskSender) -> Self {
-        Self::with_login(report_tx, LoginManager::new())
+        let dir = dirs::default_state_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = BlobDatabase::create(dir.join("ariadne.redb")).unwrap_or_else(|err| {
+            eprintln!("failed to open ariadne.redb ({err}); running without persistence");
+            BlobDatabase::in_memory()
+        });
+        let mut instance_manager = InstanceManager::default();
+        if let Ok(instances) = db.list_instances() {
+            for instance in instances {
+                instance_manager
+                    .instances
+                    .insert(instance.name.to_string(), instance);
+            }
+        }
+        if let Ok(Some(active_instance)) = db.get_active_instance() {
+            instance_manager.active_instance = active_instance;
+        }
+        Self::with_storage(report_tx, LoginManager::new(), db, instance_manager)
     }
 
     pub(crate) fn with_login(report_tx: TaskSender, login: LoginManager) -> Self {
+        Self::with_storage(
+            report_tx,
+            login,
+            BlobDatabase::in_memory(),
+            InstanceManager::default(),
+        )
+    }
+
+    fn with_storage(
+        report_tx: TaskSender,
+        login: LoginManager,
+        db: BlobDatabase,
+        instances: InstanceManager,
+    ) -> Self {
         let mut login = login;
         let state = State {
             revision: 0,
@@ -61,6 +106,10 @@ impl ModManager {
                 QueueOptions::default(),
             ),
             tasks: report_tx,
+            db,
+            catalog: GameCatalog::new(),
+            detected: Vec::new(),
+            instances,
         }
     }
     pub async fn execute(&mut self, command: Command) -> (Outcome, Vec<Event>) {
@@ -103,6 +152,97 @@ impl ModManager {
                 };
                 let outcome = Outcome::Report(reg.diagnostic_report());
                 (outcome, vec![])
+            }
+            Command::LoadGameCatalog => {
+                let Ok(Some(exe_path)) =
+                    env::current_exe().and_then(|p| Ok(Utf8PathBuf::from_path_buf(p).ok()))
+                else {
+                    return (Outcome::Failed("failed to find exe".into()), vec![]);
+                };
+                let Some(exe_dir) = exe_path.parent() else {
+                    return (Outcome::Failed("failed to find exe dir".into()), vec![]);
+                };
+                let dir = exe_dir.join("supported");
+                let result = task::spawn_blocking(move || {
+                    let mut catalog = GameCatalog::new();
+                    catalog
+                        .collect(&dir)
+                        .map_err(|err| format!("{dir}: {err}"))
+                        .map(|_| catalog)
+                })
+                .await;
+
+                let catalog = match result {
+                    Ok(Ok(catalog)) => catalog,
+                    Ok(Err(msg)) => return (Outcome::Failed(msg), vec![]),
+                    Err(_) => return (Outcome::Failed("catalog task panicked".into()), vec![]),
+                };
+                let count = catalog.steam_games().count() + catalog.gog_games().count();
+                self.catalog = catalog;
+                (Outcome::Report(format!("{count} supported games")), vec![])
+            }
+            Command::DetectGames => {
+                let catalog = self.catalog.clone();
+                let result = task::spawn_blocking(move || {
+                    ariadne_games::location::steam::find_installed_games(catalog)
+                })
+                .await;
+                let Ok(found) = result else {
+                    return (Outcome::Failed("detect task panicked".into()), vec![]);
+                };
+                self.detected = found
+                    .into_iter()
+                    .filter_map(|game| {
+                        let name = self.catalog.get(&game.vendor)?.name.clone();
+                        Some(DetectedGame { name, game })
+                    })
+                    .collect();
+                (Outcome::Accepted, vec![Event::Snapshot(self.snapshot())])
+            }
+            Command::AddInstance { name, vendor } => {
+                let Some(detected) = self.detected.iter().find(|g| g.game.vendor == vendor) else {
+                    return (Outcome::Failed("game was not detected".into()), vec![]);
+                };
+                if self.instances.instances.contains_key(&name) {
+                    return (Outcome::Failed("instance already exists".into()), vec![]);
+                }
+                let instance = mods::Instance {
+                    name: name.as_str().into(),
+                    game: detected.game.clone(),
+                    profiles: IndexMap::from([("Default".to_string(), mods::List::default())]),
+                    active_profile: "Default".into(),
+                };
+                if let Err(err) = self.db.upsert_instance(&instance) {
+                    return (Outcome::Failed(err.to_string()), vec![]);
+                }
+                if let Err(err) = self.db.set_active_instance(&name) {
+                    return (Outcome::Failed(err.to_string()), vec![]);
+                }
+                self.instances.instances.insert(name.clone(), instance);
+                self.instances.active_instance = name.clone();
+                (
+                    Outcome::Accepted,
+                    vec![
+                        Event::Instances(InstancesEvent::Added(name)),
+                        Event::Snapshot(self.snapshot()),
+                    ],
+                )
+            }
+            Command::SelectInstance { name } => {
+                if !self.instances.instances.contains_key(&name) {
+                    return (Outcome::Failed("unknown instance".into()), vec![]);
+                }
+                self.instances.active_instance = name.clone();
+                if let Err(err) = self.db.set_active_instance(&name) {
+                    return (Outcome::Failed(err.to_string()), vec![]);
+                }
+                (
+                    Outcome::Accepted,
+                    vec![
+                        Event::Instances(InstancesEvent::Activated(name)),
+                        Event::Snapshot(self.snapshot()),
+                    ],
+                )
             }
             Command::Download { source } => {
                 let Ok(nxm) = NxmLink::from_str(&source) else {
@@ -151,6 +291,12 @@ impl ModManager {
         snapshot.account = AccountSnapshot {
             nexus: self.state.nexus_login.clone(),
         };
+        snapshot.instances = InstancesSnapshot {
+            names: self.instances.instances.keys().cloned().collect(),
+            active: (!self.instances.active_instance.is_empty())
+                .then(|| self.instances.active_instance.clone()),
+            detected: self.detected.clone(),
+        };
         snapshot
     }
 
@@ -164,9 +310,6 @@ impl ModManager {
     }
     // ALWAYS BE idempotent, offline, free
     fn reconcile(&mut self) -> Vec<Event> {
-        //   to-do: undeploy  extra links/copies; relink or copy missing,trash orphaned installed files, reextract missing ones from archive if exist,
-        //   trash orphaned archives, if archives purged from trash or simply absent then report event with a suggested re-download command
-        //   cancel any in-flight job absent from the restored state's job registry, etc.
         vec![]
     }
 

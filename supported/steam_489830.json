@@ -1,0 +1,21 @@
+{
+    "name": "Skyrim Special Edition",
+    "protocol_ids": { "nxm": "skyrimspecialedition", "modl": "skyrimse" },
+    "platforms": {
+        "windows": {
+            "root": { "path": "", "patterns": [] },
+            "deploy_paths": {
+                "appData": {
+                    "path": "%LOCALAPPDATA%\\Skyrim Special Edition",
+                    "patterns": []
+                }
+            },
+            "install_paths": {
+                "Data": { "path": "Data", "patterns": ["*.esp", "*.bsa"] },
+                "Root": { "path": "", "patterns": ["skse64*.dll"] }
+            },
+            "launch_targets": ["skse64_loader.exe", "SkyrimSE.exe"],
+            "load_order_builder": "skyrimse"
+        }
+    }
+}

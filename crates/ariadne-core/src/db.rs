@@ -1,5 +1,5 @@
 use cbor4ii::serde::{DecodeError, EncodeError};
-use redb::{Database, ReadableDatabase, TableDefinition, TypeName};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, TypeName};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Borrow, collections::TryReserveError, convert::Infallible};
 use thiserror::Error;
@@ -8,6 +8,8 @@ use crate::manager::mods::{Instance, ModContainer, ModId};
 
 const MOD_TABLE: TableDefinition<ModId, &[u8]> = TableDefinition::new("mods");
 const INSTANCE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("instances");
+const META_TABLE: TableDefinition<&str, &str> = TableDefinition::new("meta");
+const ACTIVE_INSTANCE: &str = "active_instance";
 
 impl redb::Key for ModId {
     fn compare(data1: &[u8], data2: &[u8]) -> std::cmp::Ordering {
@@ -49,6 +51,8 @@ pub struct BlobDatabase {
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
+    #[error("database: {0}")]
+    Database(#[from] redb::DatabaseError),
     #[error("transaction: {0}")]
     Transaction(#[from] redb::TransactionError),
     #[error("table: {0}")]
@@ -72,6 +76,59 @@ fn decode<T: for<'a> Deserialize<'a>>(data: &[u8]) -> Result<T, DecodeError<Infa
 }
 
 impl BlobDatabase {
+    pub fn create(path: impl AsRef<std::path::Path>) -> Result<Self, DatabaseError> {
+        Self::init(Database::create(path)?)
+    }
+
+    pub fn in_memory() -> Self {
+        let db = Database::builder()
+            .create_with_backend(redb::backends::InMemoryBackend::new())
+            .unwrap();
+        Self::init(db).unwrap()
+    }
+
+    fn init(db: Database) -> Result<Self, DatabaseError> {
+        let write_txn = db.begin_write()?;
+        write_txn.open_table(MOD_TABLE)?;
+        write_txn.open_table(INSTANCE_TABLE)?;
+        write_txn.open_table(META_TABLE)?;
+        write_txn.commit()?;
+        Ok(Self { db })
+    }
+
+    pub fn list_instances(&self) -> Result<Vec<Instance>, DatabaseError> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(INSTANCE_TABLE)?;
+        let instances: Vec<Instance> = table
+            .iter()?
+            .filter_map(|r| {
+                let r = r.ok()?;
+                let inst: Instance = decode(r.1.value()).ok()?;
+                Some(inst)
+            })
+            .collect();
+        Ok(instances)
+    } // todo: consider just straight up storing instancemanager instead?
+
+    pub fn get_active_instance(&self) -> Result<Option<String>, DatabaseError> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(META_TABLE)?;
+        let Some(result) = table.get(ACTIVE_INSTANCE)? else {
+            return Ok(None);
+        };
+        Ok(Some(result.value().into()))
+    }
+
+    pub fn set_active_instance(&self, name: &str) -> Result<(), DatabaseError> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(META_TABLE)?;
+            table.insert(ACTIVE_INSTANCE, name)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     fn insert<'a, K, T>(
         &self,
         table: TableDefinition<K, &[u8]>,
